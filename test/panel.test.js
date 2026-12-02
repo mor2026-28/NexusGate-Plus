@@ -326,7 +326,8 @@ test('5. High-entropy subToken security (/sub/all returns 404) & clean CLI --sho
   assert.ok(subRes.text.includes('🤖 AI 专线'));
   assert.ok(subRes.text.includes('DOMAIN-SUFFIX,openai.com,🤖 AI 专线'));
   assert.ok(subRes.text.includes('DOMAIN-SUFFIX,google.com,🔰 节点选择'));
-  assert.ok(subRes.text.includes('GEOIP,CN,🎯 全球直连,no-resolve'));
+  assert.ok(subRes.text.includes('GEOIP,CN,🎯 全球直连'));
+  assert.ok(!subRes.text.includes('GEOIP,CN,🎯 全球直连,no-resolve'), 'GEOIP,CN must NOT have no-resolve or domestic domains bypass direct routing');
 
   const cliInfo = spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js'), '--show-info'], {
     env: { ...process.env, NG_DATA_FILE: path.join(tmpDir, 'nexusgate.json') },
@@ -4008,7 +4009,7 @@ test('34. v1.0.14 Remote Relay (vm备用 / dmit 120dao) Migration Isolation, Mas
 
     const jsRes = await req(`${prefix}/api/cluster/nexus-agent.js`);
     assert.equal(jsRes.status, 200);
-    assert.ok(jsRes.text.includes('1.0.24'), 'nexus-agent.js must be v1.0.24');
+    assert.ok(jsRes.text.includes('1.0.25'), 'nexus-agent.js must be v1.0.25');
   }
 
   // 2. Issue a valid Let's Encrypt-like CA cert for Master Panel (zz.vponlive.com) and bind it to Master Panel
@@ -5164,4 +5165,103 @@ test('43. v1.0.24 Parallel TCP + Real 204 Dual-Latency Probe (tcpMs + delayMs) &
   assert.equal(extracted.stateData.outbounds.length, store.state.outbounds.length, 'All outbounds must be backed up');
   assert.equal((extracted.stateData.subGroups || []).length, (store.state.subGroups || []).length, 'All custom subscriptions (subGroups) must be backed up');
   assert.equal((extracted.stateData.externalNodes || []).length, (store.state.externalNodes || []).length, 'All external nodes must be backed up');
+});
+
+test('44. v1.0.25 Clash / Surge / Sing-box Smart Routing Rules (DNS enable:true, Domestic Apps/Web 100% DIRECT, No GEOIP CN no-resolve Bug)', async () => {
+  const { buildClashConfigYaml, buildSurgeConfig, formatSubscription } = require('../lib/subscriptions');
+  const mockItems = [
+    {
+      inbound: { id: 'inb_clash_test', remark: 'HK-Relay-01', protocol: 'vless', port: 443, up: 0, down: 0 },
+      client: { id: 'cli_1', subId: 'sub_test_clash_v1025' },
+      link: {
+        name: 'HK-Relay-01',
+        uri: 'vless://11111111-1111-1111-1111-111111111111@vm.362353.xyz:443?encryption=none&security=reality&sni=www.tesla.com#HK-Relay-01',
+        clashYaml: '  - {name: "HK-Relay-01", type: vless, server: vm.362353.xyz, port: 443, uuid: 11111111-1111-1111-1111-111111111111, tls: true, udp: true}',
+        surgeLine: 'HK-Relay-01 = ss, vm.362353.xyz, 443, encrypt-method=aes-128-gcm, password=test',
+        singboxJson: JSON.stringify({ type: 'vless', tag: 'HK-Relay-01', server: 'vm.362353.xyz', server_port: 443, uuid: '11111111-1111-1111-1111-111111111111' })
+      }
+    }
+  ];
+
+  const yaml = buildClashConfigYaml(mockItems);
+
+  // 1. Verify DNS block uses `enable: true` (NOT `enabled: true`) + domestic DoH/DNS + fallback-filter
+  assert.ok(yaml.includes('\n  enable: true\n'), 'Clash DNS must use enable: true');
+  assert.ok(!yaml.includes('\n  enabled: true\n'), 'Clash DNS must NOT have legacy typo enabled: true');
+  assert.ok(yaml.includes('enhanced-mode: fake-ip'), 'Clash DNS must set enhanced-mode: fake-ip');
+  assert.ok(yaml.includes('default-nameserver:'), 'Clash DNS must set default-nameserver');
+  assert.ok(yaml.includes('223.5.5.5') && yaml.includes('119.29.29.29'), 'Clash DNS must include domestic AliDNS & DNSPod');
+  assert.ok(yaml.includes('geoip-code: CN'), 'Clash DNS fallback-filter must include geoip-code: CN');
+
+  // 2. Verify GEOIP,CN does NOT have no-resolve (root cause of domestic apps/sites leaking to proxy)
+  assert.ok(yaml.includes('  - GEOIP,CN,🎯 全球直连\n'), 'Clash rules must contain GEOIP,CN,🎯 全球直连 without no-resolve');
+  assert.ok(!yaml.includes('GEOIP,CN,🎯 全球直连,no-resolve'), 'GEOIP,CN must NOT have no-resolve');
+
+  // 3. Verify comprehensive domestic Chinese apps/software/websites route to DIRECT / 国内媒体 BEFORE MATCH
+  const matchIdx = yaml.indexOf('  - MATCH,🐟 漏网之鱼');
+  const geoipIdx = yaml.indexOf('  - GEOIP,CN,🎯 全球直连\n');
+  assert.ok(geoipIdx > 0 && matchIdx > geoipIdx, 'GEOIP,CN must precede MATCH');
+
+  const requiredDirectDomains = [
+    'cn', 'qq.com', 'wechat.com', 'weixin.qq.com', 'tencent.com',
+    'taobao.com', 'tmall.com', 'alipay.com', 'aliyun.com', 'amap.com', 'dingtalk.com',
+    'douyin.com', 'bytedance.com', 'toutiao.com', 'feishu.cn',
+    'jd.com', 'pinduoduo.com', 'yangkeduo.com', 'meituan.com', 'dianping.com', 'xiaohongshu.com',
+    'kuaishou.com', 'weibo.com', 'zhihu.com', 'baidu.com', '163.com',
+    'huawei.com', 'xiaomi.com', '12306.cn', 'ctrip.com', 'didi.com', 'unionpay.com', 'deepseek.com'
+  ];
+  for (const d of requiredDirectDomains) {
+    const rule = `  - DOMAIN-SUFFIX,${d},🎯 全球直连`;
+    const idx = yaml.indexOf(rule);
+    assert.ok(idx > 0 && idx < geoipIdx, `Domestic domain ${d} must be routed to 🎯 全球直连 before GEOIP,CN`);
+  }
+
+  const requiredCnMedia = ['bilibili.com', 'iqiyi.com', 'youku.com', 'mgtv.com', 'music.163.com'];
+  for (const d of requiredCnMedia) {
+    const rule = `  - DOMAIN-SUFFIX,${d},🌏 国内媒体`;
+    const idx = yaml.indexOf(rule);
+    assert.ok(idx > 0 && idx < geoipIdx, `Domestic media ${d} must be routed to 🌏 国内媒体 before GEOIP,CN`);
+  }
+
+  // 4. Verify overseas AI / Google / YouTube / Netflix / Telegram route to proxy groups before GEOIP,CN
+  assert.ok(yaml.includes('  - DOMAIN-SUFFIX,openai.com,🤖 AI 专线'), 'OpenAI must route to AI 专线');
+  assert.ok(yaml.includes('  - DOMAIN-SUFFIX,claude.ai,🤖 AI 专线'), 'Claude must route to AI 专线');
+  assert.ok(yaml.includes('  - DOMAIN-SUFFIX,gemini.google.com,🤖 AI 专线'), 'Gemini must route to AI 专线');
+  assert.ok(yaml.includes('  - DOMAIN-SUFFIX,youtube.com,🌍 国外媒体'), 'YouTube must route to 国外媒体');
+  assert.ok(yaml.includes('  - DOMAIN-SUFFIX,netflix.com,🎥 NETFLIX'), 'Netflix must route to NETFLIX');
+  assert.ok(yaml.includes('  - DOMAIN-SUFFIX,telegram.org,📲 电报信息'), 'Telegram must route to 电报信息');
+  assert.ok(yaml.includes('  - DOMAIN-SUFFIX,google.com,🔰 节点选择'), 'Google must route to 节点选择');
+
+  // 5. Verify Surge config also includes comprehensive domestic direct rules + GEOIP,CN,DIRECT
+  const surge = buildSurgeConfig(mockItems);
+  assert.ok(surge.includes('DOMAIN-SUFFIX,wechat.com,DIRECT'), 'Surge must route wechat.com DIRECT');
+  assert.ok(surge.includes('DOMAIN-SUFFIX,douyin.com,DIRECT'), 'Surge must route douyin.com DIRECT');
+  assert.ok(surge.includes('DOMAIN-SUFFIX,alipay.com,DIRECT'), 'Surge must route alipay.com DIRECT');
+  assert.ok(surge.includes('GEOIP,CN,DIRECT'), 'Surge must include GEOIP,CN,DIRECT');
+
+  // 6. Verify Sing-box JSON subscription includes full domestic direct domain_suffix list
+  const mockState = {
+    updatedAt: '2026-12-02T00:00:00Z',
+    settings: { webDomain: 'zz.vponlive.com', subToken: 'agg_tok' },
+    clusterNodes: [{ id: 'local', isLocal: true, host: 'zz.vponlive.com', domain: 'zz.vponlive.com' }],
+    inbounds: [{
+      id: 'inb_sb_test',
+      nodeId: 'local',
+      tag: 'inb-sb-test',
+      remark: 'SG-Test',
+      protocol: 'vless',
+      port: 443,
+      enable: true,
+      settings: { clients: [{ id: '11111111-1111-1111-1111-111111111111', email: 'u1', subId: 'sub_sb_tok' }] },
+      streamSettings: { network: 'tcp', security: 'none' },
+      clients: [{ id: '11111111-1111-1111-1111-111111111111', email: 'u1', subId: 'sub_sb_tok', enable: true }]
+    }],
+    certificates: []
+  };
+  const sbRes = formatSubscription(mockState, 'sub_sb_tok', 'singbox', 'zz.vponlive.com');
+  assert.ok(sbRes && sbRes.body, 'Sing-box subscription must render');
+  const sbJson = JSON.parse(sbRes.body);
+  const directRule = sbJson.route.rules.find((r) => r.outbound === 'direct' && Array.isArray(r.domain_suffix));
+  assert.ok(directRule && directRule.domain_suffix.length >= 100, 'Sing-box direct rule must include 100+ domestic domains');
+  assert.ok(directRule.domain_suffix.includes('douyin.com') && directRule.domain_suffix.includes('alipay.com') && directRule.domain_suffix.includes('wechat.com'));
 });
