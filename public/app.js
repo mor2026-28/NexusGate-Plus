@@ -178,6 +178,19 @@ function fmtDateTime(val) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function fmtTimeAgoShort(val) {
+  if (!val) return '';
+  const ts = typeof val === 'number' ? val : Date.parse(val);
+  if (!ts || Number.isNaN(ts)) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return `${sec}秒前`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}分钟前`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}小时前`;
+  return `${Math.floor(hr / 24)}天前`;
+}
+
 function toDatetimeLocalValue(ts) {
   const n = Number(ts || 0);
   if (!Number.isFinite(n) || n <= 0) return '';
@@ -530,7 +543,7 @@ function setPage(page) {
     guide: '容灾与集群教程'
   };
   $('#page-title').textContent = titles[page] || '控制台';
-  $('#breadcrumb').textContent = `NexusGate Plus · v1.0.26 / ${titles[page] || ''}`;
+  $('#breadcrumb').textContent = `NexusGate Plus · v1.0.27 / ${titles[page] || ''}`;
   if (pageChanged) {
     state.search = '';
     window.scrollTo(0, 0);
@@ -618,7 +631,7 @@ function renderOverview() {
     <section class="cluster-hub-banner">
       <div class="cluster-hub-left">
         <div class="cluster-hub-title">
-          <span class="tag">NexusGate Plus v1.0.26</span>
+          <span class="tag">NexusGate Plus v1.0.27</span>
           <span>分布式中转与共享落地主控中心</span>
         </div>
         <p class="cluster-hub-desc">一主控统管全部中转机（各自独立域名）与无域名共享落地 SS 节点池；支持多台 3x-ui 数据无损归并，主力中转故障时一键切换备用机与 Cloudflare 解析 IP。</p>
@@ -626,6 +639,19 @@ function renderOverview() {
           <span class="tag">🖥 中转入口机: ${relayCnt} 台</span>
           <span class="tag tls">⇄ 共享落地机: ${exitCnt} 台</span>
           <span class="tag relay">🛡 热备容灾机: ${standbyCnt} 台</span>
+          ${(() => {
+            const totalN = clusterNodes.length || counts.nodes || 1;
+            const onlineN = counts.onlineNodes !== undefined ? counts.onlineNodes : clusterNodes.filter((n) => n.status === 'online').length;
+            const offlineN = counts.offlineNodes !== undefined ? counts.offlineNodes : clusterNodes.filter((n) => n.status === 'offline' || n.status === 'offline-failover').length;
+            const pendingN = counts.pendingNodes !== undefined ? counts.pendingNodes : clusterNodes.filter((n) => n.status === 'pending').length;
+            if (offlineN === 0 && pendingN === 0) {
+              return `<span class="tag tls">● 全部在线 (${onlineN}/${totalN})</span>`;
+            }
+            const parts = [];
+            if (offlineN > 0) parts.push(`${offlineN} 离线`);
+            if (pendingN > 0) parts.push(`${pendingN} 待接入`);
+            return `<span class="tag" style="color:var(--danger);background:var(--danger-soft);border-color:color-mix(in srgb,var(--danger) 35%,var(--line))">● ${onlineN}/${totalN} 在线 (${parts.join(' · ')})</span>`;
+          })()}
         </div>
       </div>
       <div class="cluster-hub-actions">
@@ -796,13 +822,37 @@ function renderCluster() {
     const activeFoObj = nodes.find((x) => x.id === n.activeFailoverTo);
     const isFailedOver = Boolean(n.activeFailoverTo);
 
+    const isPending = !n.isLocal && (n.status === 'pending' || (!n.lastSeenAt && !n.agentConnected && n.status !== 'online'));
+    const isOffline = !n.isLocal && (n.status === 'offline' || n.status === 'offline-failover');
+    const isOnline = n.isLocal || n.status === 'online';
+    const dotClass = isOnline ? '' : ((isPending || isOffline) ? 'error' : 'stopped');
+    const seenAgo = fmtTimeAgoShort(n.lastSeenAt);
+    const dotTitle = isOnline
+      ? (n.isLocal ? '主控本机在线' : `Agent 在线${seenAgo ? ` (最后心跳: ${seenAgo})` : ''}`)
+      : (isPending
+          ? '尚未检测到 Agent 心跳：请复制下方 Agent 命令到该 VPS 的 SSH 中运行'
+          : (isOffline
+              ? `Agent 心跳超时已离线${seenAgo ? ` (最后在线: ${seenAgo})` : ''}`
+              : '已切换至热备容灾机接管'));
+    const statusPillHtml = isPending
+      ? '<span class="node-status-pill pending" title="尚未部署 Agent，请复制下方命令到 VPS 执行">未接入 Agent</span>'
+      : (isOffline
+          ? `<span class="node-status-pill offline" title="心跳超时已掉线${seenAgo ? ` (${seenAgo})` : ''}">已离线${seenAgo ? ` · ${seenAgo}` : ''}</span>`
+          : (n.status === 'failover-standby' ? '<span class="node-status-pill failover">容灾接管中</span>' : ''));
+    const metricsHtml = isPending
+      ? '<b style="color:var(--danger)">等待 Agent 接入</b>'
+      : (isOffline
+          ? `<b style="color:var(--danger)">已离线${n.metrics ? ` (${n.metrics.cpuPct ?? 0}% · ${n.metrics.memUsedMB ?? 0} MB)` : ''}</b>`
+          : `<b>${n.metrics?.cpuPct ?? 0}% · ${n.metrics?.memUsedMB ?? 0} MB</b>`);
+
     return `
-      <article class="node-card role-${esc(n.role)} ${isFailedOver ? 'failover-active' : ''}" draggable="true" data-node-card-id="${esc(n.id)}">
+      <article class="node-card role-${esc(n.role)} ${isFailedOver ? 'failover-active' : ''} ${isPending ? 'status-pending' : (isOffline ? 'status-offline' : '')}" draggable="true" data-node-card-id="${esc(n.id)}">
         <div class="node-head">
           <div style="min-width:0;flex:1">
             <div class="node-title">
-              <span class="live-dot ${n.status === 'online' ? '' : 'stopped'}"></span>
+              <span class="live-dot ${dotClass}" title="${esc(dotTitle)}"></span>
               <span>${esc(n.name)}</span>
+              ${statusPillHtml}
             </div>
             <small class="muted" style="margin-top:3px;display:block">
               ${n.domain
@@ -824,7 +874,7 @@ function renderCluster() {
 
         <div class="node-meta">
           <div><span>承载入站 / 客户数</span><b>${n.inboundsCount || 0} 节点 · ${n.clientsCount || 0} 客户</b></div>
-          <div><span>CPU / 常驻内存</span><b>${n.metrics?.cpuPct ?? 1.5}% · ${n.metrics?.memUsedMB ?? 24} MB</b></div>
+          <div><span>CPU / 常驻内存</span>${metricsHtml}</div>
           <div><span>节点累计总流量</span><b>↑${fmtBytes(n.upTotal || 0)} / ↓${fmtBytes(n.downTotal || 0)}</b></div>
           <div>
             <span>${n.role === 'exit' ? '落地机容错备份状态' : '自动容灾与同步策略'}</span>
@@ -877,7 +927,7 @@ function renderCluster() {
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:auto">
           <button data-action="sync-cluster-node" data-id="${esc(n.id)}">↻ 同步下发配置</button>
           <button data-action="preview-node-config" data-id="${esc(n.id)}">｛｝ 节点配置</button>
-          ${!n.isLocal ? `<button data-copy="${esc(n.installCommand || '')}">📋 复制 Agent 命令</button>` : `<button data-action="Filter-node-inbounds" data-node="${esc(n.id)}">◫ 管理节点</button>`}
+          ${!n.isLocal ? `<button class="${isPending ? 'primary' : ''}" data-copy="${esc(n.installCommand || '')}">📋 复制 Agent 命令</button>` : `<button data-action="Filter-node-inbounds" data-node="${esc(n.id)}">◫ 管理节点</button>`}
           ${(n.role === 'relay' || n.role === 'hybrid') && n.domain ? `<button data-action="test-node-cf" data-id="${esc(n.id)}" title="检测 Cloudflare API Token 是否能自动识别该域名与 Zone ID">🔍 测 CF 解析</button>` : ''}
           ${!n.isLocal && (n.role === 'relay' || n.role === 'hybrid') && (n.inboundsCount || 0) > 0 ? `<button data-action="cluster-probe-node-inbounds" data-id="${esc(n.id)}" title="跳转到该中转机的入站列表并一键实测其下全部节点到落地的 TCP 与真连接延迟">⚡ 测全节点延迟</button>` : ''}
           ${!n.isLocal && (n.role === 'relay' || n.role === 'hybrid') ? `<button class="primary" data-action="open-replace-primary-modal" data-id="${esc(n.id)}" title="主力机恢复或新购主力机到位时，一键将当前顶替机的全部节点/规则/域名无缝移交新主力机，并将原机自动退居为共享热备机或原地替换 IP">🔄 主力接管 / 替换</button>` : ''}
@@ -2180,11 +2230,11 @@ function openSubGroupModal(existing = null, preselectedKeys = null) {
       <label style="justify-content:center">
         <span>节点实连级限制同步与启用状态</span>
         <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px">
-          <label style="flex-direction:row;align-items:center;gap:6px;font-weight:500">
+          <label style="flex-direction:row;align-items:center;justify-content:flex-start;gap:6px;font-weight:500">
             <input type="checkbox" name="syncNodeLimits" style="width:15px;min-height:15px" ${existing?.syncNodeLimits !== false ? 'checked' : ''}>
             <span>同步将 IP/设备限制下发到所选单用户节点内核 (Sing-box 实连级拦截)</span>
           </label>
-          <label style="flex-direction:row;align-items:center;gap:6px;font-weight:500">
+          <label style="flex-direction:row;align-items:center;justify-content:flex-start;gap:6px;font-weight:500">
             <input type="checkbox" name="enabled" style="width:15px;min-height:15px" ${existing?.enabled !== false ? 'checked' : ''}>
             <span>立即启用此组合订阅</span>
           </label>
@@ -2461,7 +2511,7 @@ function renderMigrate() {
               <span>新建机器公网 IP (仅选「自动新建」时选填)</span>
               <input id="migrate-node-ip" placeholder="例如：45.76.210.55">
             </label>
-            <label class="wide" style="flex-direction:row;align-items:center;gap:8px">
+            <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px">
               <input type="checkbox" id="migrate-dedup-exits" style="width:16px;min-height:16px" checked>
               <span><b>跨机隔离与共享落地自动去重</b>：不同中转机的相同端口 (如 443) 自动隔离互不冲突；多台机器共用的相同落地节点 (相同 IP:端口) 自动去重合并</span>
             </label>
@@ -2791,12 +2841,12 @@ function renderSettings() {
             </div>
           </label>
 
-          <label class="wide" style="flex-direction:row;align-items:center;gap:8px">
+          <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px">
             <input type="checkbox" name="strictBasePath" style="width:16px;min-height:16px" ${s.strictBasePath !== false ? 'checked' : ''}>
             <span><b>禁止单 IP+端口直接访问面板</b>（默认开启：访问无安全路径的 <code>IP:端口/</code> 直接返回 404，必须通过 <code>IP/域名:端口/安全路径/</code> 访问）</span>
           </label>
 
-          <label class="wide" style="flex-direction:row;align-items:center;gap:8px;padding:10px 12px;border-radius:9px;background:var(--success-soft);border:1px solid color-mix(in srgb,var(--success) 30%,var(--line))">
+          <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;padding:10px 12px;border-radius:9px;background:var(--success-soft);border:1px solid color-mix(in srgb,var(--success) 30%,var(--line))">
             <input type="checkbox" name="pureMasterMode" style="width:16px;min-height:16px" ${s.pureMasterMode ? 'checked' : ''}>
             <span><b style="color:var(--success)">🍃 开启「纯主控超低内存模式 (Pure Master Low-RAM Mode)」</b>（适合 512MB 小内存 VPS 或与探针/Flux/Caddy 共存：主控本机仅运行管理面板与组合订阅中心，不启动本机 Sing-box 转发进程，常驻内存仅 ~18MB，可轻松统管 50+ 台设备与几百用户订阅）</span>
           </label>
@@ -3990,7 +4040,7 @@ function openClientModal(inbound, existingClient = null) {
           <button type="button" data-action="gen-client-modal-email">🎲 随机标识</button>
         </div>
       </label>
-      <label style="flex-direction:row;align-items:center;gap:8px;padding-top:22px">
+      <label style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;padding-top:22px">
         <input type="checkbox" name="enable" style="width:18px;min-height:18px" ${c.enable !== false ? 'checked' : ''}>
         <span><b>启用该用户</b>（停用后仅断开该用户，不影响同节点下其他用户）</span>
       </label>
@@ -4624,7 +4674,7 @@ function openOutboundModal(existing = null) {
             </div>
           </label>
 
-          <label class="wide" style="flex-direction:row;align-items:center;gap:8px">
+          <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px">
             <input type="checkbox" name="insecure" id="out-f-insecure" style="width:16px;min-height:16px" ${item.insecure ? 'checked' : ''}>
             <span>跳过落地节点 TLS 证书校验 (insecure=true，当落地节点使用自签证书时勾选)</span>
           </label>
@@ -4833,7 +4883,7 @@ function openClusterNodeModal(existing = null, defaultRole = 'relay') {
           Cloudflare Zone ID (强烈建议留空！系统会根据上方填写的「中转机专属域名」自动查询匹配的 Zone ID，多个域名无需手动查填)
           <input name="cfZoneId" type="text" autocomplete="off" spellcheck="false" value="${esc(safeZoneId)}" placeholder="留空即可全自动按域名识别 Zone ID (无需填)">
         </label>
-        <label class="wide" style="flex-direction:row;align-items:center;gap:8px">
+        <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px">
           <input type="checkbox" name="autoFailback" style="width:16px;min-height:16px" ${n.autoFailback ? 'checked' : ''}>
           <span><b>开启主力机恢复自动回切 (Auto Failback)</b>：当主力中转机恢复在线后，自动将流量与 Cloudflare DNS 解析切回主力机（不勾选则保持在备用机，由你确认稳定后再手动点击回切）</span>
         </label>
@@ -5050,7 +5100,7 @@ function openRuleModal(existing = null) {
 
   const inboundChecks = state.inbounds.map((i) => {
     const isChecked = (r.inbound || []).includes(i.tag) ? 'checked' : '';
-    return `<label style="flex-direction:row;align-items:center;gap:6px;font-weight:500"><input type="checkbox" name="inbound_check" value="${esc(i.tag)}" style="width:15px;min-height:15px" ${isChecked}><span><code>${esc(i.tag)}</code> (${esc(i.remark)} :${i.port})</span></label>`;
+    return `<label style="flex-direction:row;align-items:center;justify-content:flex-start;gap:6px;font-weight:500"><input type="checkbox" name="inbound_check" value="${esc(i.tag)}" style="width:15px;min-height:15px" ${isChecked}><span><code>${esc(i.tag)}</code> (${esc(i.remark)} :${i.port})</span></label>`;
   }).join('');
 
   openModal(
@@ -5123,7 +5173,7 @@ function openRuleModal(existing = null) {
         <input name="user" value="${esc((r.user || []).join(', '))}" placeholder="可选，按客户端标识匹配">
       </label>
 
-      <label class="wide" style="flex-direction:row;align-items:center;gap:8px">
+      <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px">
         <input type="checkbox" name="ip_is_private" style="width:16px;min-height:16px" ${r.ip_is_private ? 'checked' : ''}>
         <span>匹配私有内网 IP 地址 (geoip:private / ip_is_private)</span>
       </label>
@@ -6035,7 +6085,7 @@ document.addEventListener('click', async (e) => {
             <input name="domain" value="${esc(state.settings.webDomain || 'www.apple.com')}" required>
             <small>自动包含本机公网 IPv4 作为 SAN 扩展</small>
           </label>
-          <label class="wide" style="flex-direction:row;align-items:center;gap:8px">
+          <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px">
             <input type="checkbox" name="applyToPanel" style="width:16px;min-height:16px" checked>
             <span>同时绑定为面板 HTTPS 登录证书与节点默认证书</span>
           </label>
@@ -6206,7 +6256,7 @@ document.addEventListener('click', async (e) => {
             <span class="muted" style="font-size:12px" id="restore-file-label">推荐上传 .zip 全量主控灾备包（内含 SSL 证书文件与完整集群状态，无需手动复制粘贴）</span>
           </label>
 
-          <label class="wide" style="flex-direction:row;align-items:center;gap:8px;padding:10px 12px;border-radius:9px;background:var(--surface-soft);border:1px solid var(--line)">
+          <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;padding:10px 12px;border-radius:9px;background:var(--surface-soft);border:1px solid var(--line)">
             <input type="checkbox" name="restorePanelSettings" id="restore-panel-settings-chk" style="width:16px;min-height:16px" checked>
             <span><b>同步恢复原主控的面板端口、安全根路径、管理员账密与 SSL 证书</b>（异机迁入新主控时勾选，恢复后新主控的访问端口与安全路径将变回与原主控完全一致！）</span>
           </label>

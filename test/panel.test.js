@@ -2422,6 +2422,13 @@ test('23. v1.0.2 Multi-Scenario Fault Tolerance: Smart On-Change Sync (0 Idle Tr
     'When standbySyncMode is on_change, Standby node must prewarm Primary inbounds'
   );
 
+  // First bring hkNode online via a real Agent heartbeat (since v1.0.27 new nodes start pending and never false-failover before first connect)
+  await req('/SecPath16Chars99/api/cluster/heartbeat', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${hkNode.token}`, 'x-nexus-node': hkNode.id },
+    body: JSON.stringify({ nodeId: hkNode.id, token: hkNode.token, metrics: { cpuPct: 1.5, memUsedMB: 64 } })
+  });
+
   // 3. Simulate Primary Relay (hkNode) disconnecting for 3 minutes (>= 2m threshold) and test Auto-Failover Watchdog
   const futureMs = Date.now() + 3 * 60 * 1000;
   const hcRes1 = await req('/SecPath16Chars99/api/cluster/health-check', {
@@ -4009,7 +4016,7 @@ test('34. v1.0.14 Remote Relay (vm备用 / dmit 120dao) Migration Isolation, Mas
 
     const jsRes = await req(`${prefix}/api/cluster/nexus-agent.js`);
     assert.equal(jsRes.status, 200);
-    assert.ok(jsRes.text.includes('1.0.26'), 'nexus-agent.js must be v1.0.26');
+    assert.ok(jsRes.text.includes('1.0.27'), 'nexus-agent.js must be v1.0.27');
   }
 
   // 2. Issue a valid Let's Encrypt-like CA cert for Master Panel (zz.vponlive.com) and bind it to Master Panel
@@ -5343,7 +5350,7 @@ test('45. v1.0.26 Server Reorder API & Persistence + Gzip/ETag/304 Static & API 
     r.end();
   });
 
-  const jsGzip = await rawFetch(`${basePath}/app.js?v=1.0.26`);
+  const jsGzip = await rawFetch(`${basePath}/app.js?v=1.0.27`);
   assert.equal(jsGzip.status, 200);
   assert.equal(jsGzip.headers['content-encoding'], 'gzip', 'app.js must be gzip-compressed');
   assert.ok(String(jsGzip.headers['cache-control']).includes('immutable'), 'versioned app.js must be immutable-cached');
@@ -5351,7 +5358,7 @@ test('45. v1.0.26 Server Reorder API & Persistence + Gzip/ETag/304 Static & API 
   const jsPlain = zlib.gunzipSync(jsGzip.buf).toString('utf8');
   assert.ok(jsGzip.buf.length < jsPlain.length * 0.35, `app.js gzip ratio should save >65% (got ${jsGzip.buf.length} vs ${jsPlain.length})`);
 
-  const js304 = await rawFetch(`${basePath}/app.js?v=1.0.26`, { 'if-none-match': jsGzip.headers['etag'] });
+  const js304 = await rawFetch(`${basePath}/app.js?v=1.0.27`, { 'if-none-match': jsGzip.headers['etag'] });
   assert.equal(js304.status, 304, 'Matching If-None-Match must return 304 Not Modified');
 
   const htmlGzip = await rawFetch(`${basePath}/`);
@@ -5372,4 +5379,113 @@ test('45. v1.0.26 Server Reorder API & Persistence + Gzip/ETag/304 Static & API 
   assert.ok(jsPlain.includes('data-lazy-outbounds="1"'), 'Lazy-populated outbound select must exist');
   assert.ok(jsPlain.includes('compositionstart'), 'IME-safe search debounce must exist');
   assert.ok(!jsPlain.includes('_legacyOpenAggregateQrModalUnused'), 'Legacy dead code must be removed');
+});
+
+
+test('46. v1.0.27 Accurate Node Status Lifecycle (Pending Red -> Agent Heartbeat Green -> >30s Offline Red -> Reconnect Green) & Anti-False-Failover Guard', async () => {
+  const basePath = store.state.settings.webBasePath === '/' ? '' : store.state.settings.webBasePath;
+  const { checkClusterHealthAndAutoFailover } = require('../lib/failover');
+
+  // 1. Add 3 brand-new remote nodes (Relay, Exit, Standby) WITHOUT running Agent yet
+  const [rRes, eRes, sRes] = await Promise.all([
+    req(`${basePath}/api/cluster/nodes`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Fresh-Relay-Pending', role: 'relay', host: '203.0.113.10', domain: 'fresh-relay.example.com', autoFailover: true, autoFailoverMinutes: 1 })
+    }),
+    req(`${basePath}/api/cluster/nodes`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Fresh-Exit-Pending', role: 'exit', host: '203.0.113.11', exitEnabled: true })
+    }),
+    req(`${basePath}/api/cluster/nodes`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Fresh-Standby-Pending', role: 'standby', host: '203.0.113.12' })
+    })
+  ]);
+  assert.equal(rRes.status, 201);
+  assert.equal(eRes.status, 201);
+  assert.equal(sRes.status, 201);
+
+  // Immediately after creation (before Agent runs), ALL THREE must be 'pending' with empty lastSeenAt & null metrics!
+  for (const res of [rRes, eRes, sRes]) {
+    assert.equal(res.json.node.status, 'pending', 'New remote node must start as pending (red dot), not online');
+    assert.equal(res.json.node.lastSeenAt, '', 'New remote node must have empty lastSeenAt until first heartbeat');
+    assert.equal(res.json.node.metrics, null, 'New remote node must not fabricate fake CPU/RAM metrics');
+  }
+
+  // Bind Standby to Fresh-Relay and verify watchdog does NOT trigger false failover on a pending undeployed node!
+  const relayNode = rRes.json.node;
+  const standbyNode = sRes.json.node;
+  await req(`${basePath}/api/cluster/nodes/${relayNode.id}`, {
+    method: 'PUT',
+    body: JSON.stringify({ standbyNodeId: standbyNode.id, autoFailover: true, autoFailoverMinutes: 1 })
+  });
+  const wdPending = await checkClusterHealthAndAutoFailover(store, { nowMs: Date.now() + 10 * 60 * 1000, skipActiveProbe: true });
+  assert.equal(wdPending.actions.filter((a) => a.nodeId === relayNode.id).length, 0, 'Pending undeployed node must NEVER trigger false auto-failover');
+
+  // 2. Verify GET /api/cluster/nodes & GET /api/overview report pending status & counts accurately
+  const clBefore = await req(`${basePath}/api/cluster/nodes`);
+  const foundR0 = clBefore.json.nodes.find((n) => n.id === relayNode.id);
+  const foundE0 = clBefore.json.nodes.find((n) => n.id === eRes.json.node.id);
+  const foundS0 = clBefore.json.nodes.find((n) => n.id === standbyNode.id);
+  assert.equal(foundR0.status, 'pending');
+  assert.equal(foundE0.status, 'pending');
+  assert.equal(foundS0.status, 'pending');
+
+  const ovBefore = await req(`${basePath}/api/overview`);
+  assert.ok(ovBefore.json.counts.pendingNodes >= 3, 'Overview must count pending nodes');
+
+  // 3. Simulate real Agent heartbeat from Relay & Standby -> status immediately flips to 'online' (green dot)!
+  const hbRelay = await req(`${basePath}/api/cluster/heartbeat`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${relayNode.token}`, 'x-nexus-node': relayNode.id },
+    body: JSON.stringify({ nodeId: relayNode.id, token: relayNode.token, metrics: { cpuPct: 3.4, memUsedMB: 128 } })
+  });
+  assert.equal(hbRelay.status, 200);
+  const hbStandby = await req(`${basePath}/api/cluster/heartbeat`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${standbyNode.token}`, 'x-nexus-node': standbyNode.id },
+    body: JSON.stringify({ nodeId: standbyNode.id, token: standbyNode.token, metrics: { cpuPct: 0.8, memUsedMB: 96 } })
+  });
+  assert.equal(hbStandby.status, 200);
+
+  const clOnline = await req(`${basePath}/api/cluster/nodes`);
+  const foundR1 = clOnline.json.nodes.find((n) => n.id === relayNode.id);
+  const foundS1 = clOnline.json.nodes.find((n) => n.id === standbyNode.id);
+  const foundE1 = clOnline.json.nodes.find((n) => n.id === eRes.json.node.id);
+  assert.equal(foundR1.status, 'online', 'Relay must become online immediately after Agent heartbeat');
+  assert.equal(foundR1.metrics.memUsedMB, 128);
+  assert.equal(foundS1.status, 'online', 'Standby must become online immediately after Agent heartbeat');
+  assert.equal(foundE1.status, 'pending', 'Exit without heartbeat must remain pending');
+
+  // 4. Simulate Standby & Relay going silent for 45 seconds (> 30s threshold) -> both must dynamically report 'offline' (red dot)!
+  store.transact((st) => {
+    const staleIso = new Date(Date.now() - 45 * 1000).toISOString();
+    const rn = st.nodes.find((x) => x.id === relayNode.id);
+    const sn = st.nodes.find((x) => x.id === standbyNode.id);
+    if (rn) rn.lastSeenAt = staleIso;
+    if (sn) sn.lastSeenAt = staleIso;
+  });
+
+  const clOffline = await req(`${basePath}/api/cluster/nodes`);
+  assert.equal(clOffline.json.nodes.find((n) => n.id === relayNode.id).status, 'offline', 'Stale Relay (>30s) must show offline (red dot)');
+  assert.equal(clOffline.json.nodes.find((n) => n.id === standbyNode.id).status, 'offline', 'Stale Standby (>30s) must show offline (red dot)');
+
+  const ovOffline = await req(`${basePath}/api/overview`);
+  assert.ok(ovOffline.json.counts.offlineNodes >= 2, 'Overview must count offline nodes');
+
+  // 5. Simulate Relay reconnecting with fresh heartbeat -> flips back to 'online' (green dot)!
+  const hbReconnect = await req(`${basePath}/api/cluster/heartbeat`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${relayNode.token}`, 'x-nexus-node': relayNode.id },
+    body: JSON.stringify({ nodeId: relayNode.id, token: relayNode.token, metrics: { cpuPct: 2.1, memUsedMB: 132 } })
+  });
+  assert.equal(hbReconnect.status, 200);
+  const clReconnected = await req(`${basePath}/api/cluster/nodes`);
+  assert.equal(clReconnected.json.nodes.find((n) => n.id === relayNode.id).status, 'online', 'Reconnected Relay must return to online (green dot)');
+
+  // 6. Verify frontend renders red .live-dot.error + 未接入 Agent / 已离线 pills cleanly
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  assert.ok(appJs.includes('node-status-pill pending') && appJs.includes('未接入 Agent'), 'Frontend must render 未接入 Agent red pill');
+  assert.ok(appJs.includes('node-status-pill offline') && appJs.includes('已离线'), 'Frontend must render 已离线 red pill');
+  assert.ok(appJs.includes("((isPending || isOffline) ? 'error' : 'stopped')"), 'Frontend must use red .live-dot.error for pending & offline nodes');
 });

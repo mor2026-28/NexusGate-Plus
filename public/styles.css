@@ -809,3 +809,34 @@ tbody tr { content-visibility: auto; contain-intrinsic-size: auto 72px; }
   .node-nudge-btn { width: 28px; height: 28px; min-height: 28px !important; }
   .node-drag-handle { display: none; }
 }
+
+
+/* ==================== v1.0.27 Accurate Node Status Badges & Checkbox Alignment Fix ==================== */
+.form-grid > label:has(input[type="checkbox"]) {
+  justify-content: flex-start !important;
+}
+.node-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.node-status-pill.pending,
+.node-status-pill.offline {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.node-status-pill.failover {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+}
+.node-card.status-offline,
+.node-card.status-pending {
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--line));
+}

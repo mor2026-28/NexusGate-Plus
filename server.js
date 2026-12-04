@@ -59,7 +59,8 @@ const {
   probeOutboundFromRelayNode,
   syncChangedClusterNodes,
   handleAgentHeartbeat,
-  buildAgentInstallCommand
+  buildAgentInstallCommand,
+  computeEffectiveNodeStatus
 } = require('./lib/cluster');
 const {
   replacePrimaryClusterNode,
@@ -85,7 +86,7 @@ const {
   restoreBackupCertificatesToDisk
 } = require('./lib/zip');
 
-const VERSION = '1.0.26';
+const VERSION = '1.0.27';
 const APP_ROOT = __dirname;
 const PUBLIC_DIR = path.join(APP_ROOT, 'public');
 const DATA_FILE = process.env.NG_DATA_FILE || path.join(APP_ROOT, 'data', 'nexusgate.json');
@@ -1793,7 +1794,11 @@ async function handleRequest(req, res) {
       const local3xuiExists = fs.existsSync('/etc/x-ui/x-ui.db') || fs.existsSync('/root/3xui_backup.tar.gz');
 
       ensureClusterNodes(store.state);
-      const nodes = store.state.nodes || [];
+      const nowMsOv = Date.now();
+      const nodes = (store.state.nodes || []).map((n) => ({
+        ...n,
+        status: computeEffectiveNodeStatus(n, nowMsOv)
+      }));
       return sendJson(res, 200, {
         version: VERSION,
         system,
@@ -1802,6 +1807,9 @@ async function handleRequest(req, res) {
         failoverLogs: (store.state.failoverLogs || []).slice(0, 10),
         counts: {
           nodes: nodes.length,
+          onlineNodes: nodes.filter((n) => n.status === 'online').length,
+          offlineNodes: nodes.filter((n) => n.status === 'offline' || n.status === 'offline-failover').length,
+          pendingNodes: nodes.filter((n) => n.status === 'pending').length,
           relayNodes: nodes.filter((n) => n.role === 'relay' || n.role === 'hybrid').length,
           exitNodes: nodes.filter((n) => n.role === 'exit' || n.role === 'hybrid').length,
           standbyNodes: nodes.filter((n) => n.role === 'standby').length,
@@ -1879,7 +1887,7 @@ async function handleRequest(req, res) {
       const realCert = getActiveRealCert(store.state);
       ensureClusterNodes(store.state);
       return sendJson(res, 200, {
-        nodes: store.state.nodes || [],
+        nodes: (store.state.nodes || []).map((n) => ({ ...n, status: computeEffectiveNodeStatus(n) })),
         inbounds: (store.state.inbounds || []).map((i) => enrichInboundWithLinks(i, reqHostHeader)),
         outbounds: store.state.outbounds || [],
         certificates: store.state.certificates || [],
@@ -2822,10 +2830,12 @@ async function handleRequest(req, res) {
           takingOverByStandby.get(x.activeFailoverTo).push(x.name);
         }
       }
+      const nowMsCl = Date.now();
       const nodesWithStats = allNodes.map((n) => {
         const st = inboundStatsByNode.get(n.id) || { count: 0, clients: 0, up: 0, down: 0 };
         return {
           ...n,
+          status: computeEffectiveNodeStatus(n, nowMsCl),
           inboundsCount: st.count,
           clientsCount: st.clients,
           upTotal: st.up,
@@ -2905,17 +2915,10 @@ async function handleRequest(req, res) {
             password: exitPassword,
             uot: true
           },
-          status: 'online',
-          lastSeenAt: new Date().toISOString(),
-          metrics: {
-            cpuPct: 1.2,
-            memPct: 12.8,
-            memUsedMB: 24,
-            memTotalMB: 1024,
-            diskPct: 14.0,
-            sbRunning: true,
-            sbVersion: '1.12.23'
-          },
+          status: 'pending',
+          agentConnected: false,
+          lastSeenAt: '',
+          metrics: null,
           createdAt: new Date().toISOString()
         };
         st.nodes.push(createdNode);
