@@ -85,7 +85,7 @@ const {
   restoreBackupCertificatesToDisk
 } = require('./lib/zip');
 
-const VERSION = '1.0.25';
+const VERSION = '1.0.26';
 const APP_ROOT = __dirname;
 const PUBLIC_DIR = path.join(APP_ROOT, 'public');
 const DATA_FILE = process.env.NG_DATA_FILE || path.join(APP_ROOT, 'data', 'nexusgate.json');
@@ -1534,6 +1534,7 @@ function autoApplyIfEnabled(portsToOpen = []) {
 
 async function handleRequest(req, res) {
   try {
+    res._acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
     const reqHostHeader = req.headers.host || 'localhost';
     const url = new URL(req.url || '/', `http://${reqHostHeader}`);
     const rawPathname = url.pathname;
@@ -1702,7 +1703,7 @@ async function handleRequest(req, res) {
 
     // 4. Static files
     if (method === 'GET' && !pathname.startsWith('/api/')) {
-      const served = await serveStatic(PUBLIC_DIR, pathname, res, basePath);
+      const served = await serveStatic(PUBLIC_DIR, pathname, res, basePath, req);
       if (served) return;
       if (!path.extname(pathname)) {
         res.writeHead(302, { location: basePath === '/' ? '/' : `${basePath}/` });
@@ -2756,25 +2757,81 @@ async function handleRequest(req, res) {
     }
 
     // 11.5 Cluster Nodes (Relay / Exit / Standby) & Failover Orchestration Endpoints
+    if (pathname === '/api/cluster/nodes/reorder' && method === 'POST') {
+      ensureClusterNodes(store.state);
+      const body = await readJson(req);
+      const requestedIds = Array.isArray(body.nodeIds) ? body.nodeIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      if (!requestedIds.length) {
+        return sendError(res, 400, '请提供有效的服务器排序列表 (nodeIds)');
+      }
+      store.transact((st) => {
+        const current = Array.isArray(st.nodes) ? st.nodes : [];
+        const byId = new Map(current.map((n) => [n.id, n]));
+        const nextNodes = [];
+        const seen = new Set();
+        for (const id of requestedIds) {
+          if (seen.has(id)) continue;
+          const matched = byId.get(id);
+          if (matched) {
+            seen.add(id);
+            nextNodes.push(matched);
+          }
+        }
+        for (const n of current) {
+          if (!seen.has(n.id)) {
+            seen.add(n.id);
+            nextNodes.push(n);
+          }
+        }
+        nextNodes.forEach((n, idx) => { n.sortOrder = idx; });
+        st.nodes = nextNodes;
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        nodeIds: (store.state.nodes || []).map((n) => n.id),
+        nodes: store.state.nodes || []
+      });
+    }
+
     if (pathname === '/api/cluster/nodes' && method === 'GET') {
       ensureClusterNodes(store.state);
       const allNodes = store.state.nodes || [];
       const uninstallCmd = "systemctl stop nexusgate-agent nexusgate-singbox 2>/dev/null || true; systemctl disable nexusgate-agent nexusgate-singbox 2>/dev/null || true; rm -rf /opt/nexusgate-agent /etc/nexusgate /etc/systemd/system/nexusgate-agent.service /etc/systemd/system/nexusgate-singbox.service && systemctl daemon-reload";
+      const inboundStatsByNode = new Map();
+      for (const inb of store.state.inbounds || []) {
+        const nid = inb.nodeId || 'node_local';
+        let st = inboundStatsByNode.get(nid);
+        if (!st) {
+          st = { count: 0, clients: 0, up: 0, down: 0 };
+          inboundStatsByNode.set(nid, st);
+        }
+        st.count += 1;
+        st.clients += (inb.clients?.length || 0);
+        st.up += Number(inb.up || 0);
+        st.down += Number(inb.down || 0);
+      }
+      const boundPrimariesByStandby = new Map();
+      const takingOverByStandby = new Map();
+      for (const x of allNodes) {
+        if (x.standbyNodeId && x.standbyNodeId !== x.id) {
+          if (!boundPrimariesByStandby.has(x.standbyNodeId)) boundPrimariesByStandby.set(x.standbyNodeId, []);
+          boundPrimariesByStandby.get(x.standbyNodeId).push(x.name);
+        }
+        if (x.activeFailoverTo && x.activeFailoverTo !== x.id) {
+          if (!takingOverByStandby.has(x.activeFailoverTo)) takingOverByStandby.set(x.activeFailoverTo, []);
+          takingOverByStandby.get(x.activeFailoverTo).push(x.name);
+        }
+      }
       const nodesWithStats = allNodes.map((n) => {
-        const nodeInbounds = (store.state.inbounds || []).filter((i) => (i.nodeId || 'node_local') === n.id);
-        const nodeClients = nodeInbounds.reduce((acc, i) => acc + (i.clients?.length || 0), 0);
-        const upTotal = nodeInbounds.reduce((acc, i) => acc + Number(i.up || 0), 0);
-        const downTotal = nodeInbounds.reduce((acc, i) => acc + Number(i.down || 0), 0);
-        const boundPrimaryNames = allNodes.filter((x) => x.id !== n.id && x.standbyNodeId === n.id).map((x) => x.name);
-        const takingOverNames = allNodes.filter((x) => x.id !== n.id && x.activeFailoverTo === n.id).map((x) => x.name);
+        const st = inboundStatsByNode.get(n.id) || { count: 0, clients: 0, up: 0, down: 0 };
         return {
           ...n,
-          inboundsCount: nodeInbounds.length,
-          clientsCount: nodeClients,
-          upTotal,
-          downTotal,
-          boundPrimaryNames,
-          takingOverNames,
+          inboundsCount: st.count,
+          clientsCount: st.clients,
+          upTotal: st.up,
+          downTotal: st.down,
+          boundPrimaryNames: boundPrimariesByStandby.get(n.id) || [],
+          takingOverNames: takingOverByStandby.get(n.id) || [],
           installCommand: buildAgentInstallCommand(store.state, n, reqHostHeader),
           uninstallCommand: uninstallCmd
         };

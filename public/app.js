@@ -530,7 +530,7 @@ function setPage(page) {
     guide: '容灾与集群教程'
   };
   $('#page-title').textContent = titles[page] || '控制台';
-  $('#breadcrumb').textContent = `NexusGate Plus · v1.0.25 / ${titles[page] || ''}`;
+  $('#breadcrumb').textContent = `NexusGate Plus · v1.0.26 / ${titles[page] || ''}`;
   if (pageChanged) {
     state.search = '';
     window.scrollTo(0, 0);
@@ -618,7 +618,7 @@ function renderOverview() {
     <section class="cluster-hub-banner">
       <div class="cluster-hub-left">
         <div class="cluster-hub-title">
-          <span class="tag">NexusGate Plus v1.0.25</span>
+          <span class="tag">NexusGate Plus v1.0.26</span>
           <span>分布式中转与共享落地主控中心</span>
         </div>
         <p class="cluster-hub-desc">一主控统管全部中转机（各自独立域名）与无域名共享落地 SS 节点池；支持多台 3x-ui 数据无损归并，主力中转故障时一键切换备用机与 Cloudflare 解析 IP。</p>
@@ -789,7 +789,7 @@ function renderCluster() {
   const customOutbounds = (state.outbounds || []).filter((o) => !o.builtin);
   const cfConfigured = Boolean(state.settings?.cfApiToken);
 
-  const nodeCards = nodes.map((n) => {
+  const nodeCards = nodes.map((n, idx) => {
     const roleLabel = n.role === 'exit' ? '纯落地机 (Shared SS)' : (n.role === 'standby' ? '热备容灾机 (Standby)' : (n.role === 'hybrid' ? '中转+落地一体' : '中转入口机 (Relay)'));
     const roleBadgeClass = n.role === 'exit' ? 'tls' : (n.role === 'standby' ? 'relay' : '');
     const standbyObj = nodes.find((x) => x.id === n.standbyNodeId);
@@ -797,9 +797,9 @@ function renderCluster() {
     const isFailedOver = Boolean(n.activeFailoverTo);
 
     return `
-      <article class="node-card role-${esc(n.role)} ${isFailedOver ? 'failover-active' : ''}">
+      <article class="node-card role-${esc(n.role)} ${isFailedOver ? 'failover-active' : ''}" draggable="true" data-node-card-id="${esc(n.id)}">
         <div class="node-head">
-          <div>
+          <div style="min-width:0;flex:1">
             <div class="node-title">
               <span class="live-dot ${n.status === 'online' ? '' : 'stopped'}"></span>
               <span>${esc(n.name)}</span>
@@ -810,7 +810,16 @@ function renderCluster() {
                 : `服务器地址: <code>${esc(n.host)}:${n.agentPort || 19090}</code> ${n.role === 'relay' ? '· <span style="color:var(--warning)">建议在编辑中绑定专属域名</span>' : '· 纯 IP 节点'}`}
             </small>
           </div>
-          <span class="tag ${roleBadgeClass}">${roleLabel}</span>
+          <div class="node-card-head-right">
+            <span class="tag ${roleBadgeClass}">${roleLabel}</span>
+            ${nodes.length > 1 ? `
+              <div class="node-order-controls" title="拖拽卡片或点击箭头调整机器顺序">
+                <span class="node-drag-handle" aria-label="拖拽排序">⋮⋮</span>
+                <button type="button" class="node-nudge-btn" data-action="move-cluster-node" data-id="${esc(n.id)}" data-dir="-1" title="前移一位" ${idx === 0 ? 'disabled' : ''}>‹</button>
+                <button type="button" class="node-nudge-btn" data-action="move-cluster-node" data-id="${esc(n.id)}" data-dir="1" title="后移一位" ${idx === nodes.length - 1 ? 'disabled' : ''}>›</button>
+              </div>
+            ` : ''}
+          </div>
         </div>
 
         <div class="node-meta">
@@ -978,6 +987,7 @@ function renderCluster() {
             <p>每台中转机或落地机仅需安装 ~15MB 超轻量 Agent，主控离线时各节点依然 100% 正常独立运行</p>
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap">
+            ${nodes.length > 1 ? `<button data-action="open-reorder-nodes-modal" title="拖拽卡片或打开弹窗自定义调整机器顺序（集群卡片与节点筛选全局同步）">⇅ 调整机器顺序</button>` : ''}
             <button data-action="run-cluster-health-check" title="立即执行一次全集群中转与落地存活探测及自动容灾检查">🛡 立即巡检容灾状态</button>
             <button data-action="sync-all-cluster">↻ 全集群一键同步</button>
             <button class="primary" data-action="add-cluster-node" data-role="relay">＋ 添加中转机</button>
@@ -1329,12 +1339,17 @@ function renderInbounds() {
             </div>
             ${item.protocol !== 'direct' ? `
               <div style="display:flex;align-items:center;gap:5px">
-                <select class="inline-outbound-select" data-action="inline-outbound-select" data-id="${esc(item.id)}" title="一键切换该节点转发的目标落地出站">
-                  <option value="default"${selected('default', item.outboundTag || 'default')}>默认全局路由 (${esc(state.routing?.final || 'direct')})</option>
-                  <option value="direct"${selected('direct', item.outboundTag)}>direct (本地直连)</option>
-                  ${customOutboundOptCache.map((o) => (o.tag === item.outboundTag ? o.html.replace('<option ', '<option selected ') : o.html)).join('')}
-                  <option value="block"${selected('block', item.outboundTag)}>block (黑洞拦截)</option>
-                </select>
+                ${(() => {
+                  const curOut = item.outboundTag || 'default';
+                  let curLabel = `默认全局路由 (${state.routing?.final || 'direct'})`;
+                  if (curOut === 'direct') curLabel = 'direct (本地直连)';
+                  else if (curOut === 'block') curLabel = 'block (黑洞拦截)';
+                  else if (curOut !== 'default') {
+                    const tOut = outboundByTag.get(curOut);
+                    curLabel = tOut ? `⇄ ${tOut.remark || tOut.tag} (${tOut.server}:${tOut.port})` : `⇄ ${curOut}`;
+                  }
+                  return `<select class="inline-outbound-select" data-action="inline-outbound-select" data-id="${esc(item.id)}" data-lazy-outbounds="1" data-current-outbound="${esc(curOut)}" title="一键切换该节点转发的目标落地出站"><option value="${esc(curOut)}" selected>${esc(curLabel)}</option></select>`;
+                })()}
                 <button class="relay-probe-btn" data-action="probe-inbound-relay" data-id="${esc(item.id)}" title="按需从当前所属中转机实测到该目标落地出站的真连接延迟（不点0消耗）" ${state.inboundRelayPings[item.id]?.pending ? 'disabled' : ''}>⚡ 测延迟</button>
               </div>
             ` : ''}
@@ -1397,15 +1412,45 @@ function renderInbounds() {
       </div>
     </div>
 
-    <div class="node-filter-bar">
-      <span style="font-size:12px;font-weight:750;color:var(--muted);margin-right:4px">🖥 按所属服务器 (中转机 / 落地机) 筛选:</span>
-      <button class="filter-pill ${nf === 'all' ? 'active' : ''}" data-action="filter-node" data-node="all">全部服务器 (${state.inbounds.length})</button>
-      ${(state.nodes || []).map((n) => {
-        const cnt = state.inbounds.filter((i) => (i.nodeId || 'node_local') === n.id).length;
+    ${(() => {
+      const nodesList = state.nodes || [];
+      const countByNode = new Map();
+      for (const inb of state.inbounds || []) {
+        const nid = inb.nodeId || 'node_local';
+        countByNode.set(nid, (countByNode.get(nid) || 0) + 1);
+      }
+      const nodeOptionsHtml = nodesList.map((n) => {
+        const cnt = countByNode.get(n.id) || 0;
         const roleTag = n.role === 'exit' ? '[落地]' : (n.role === 'standby' ? '[备机]' : '[中转]');
-        return `<button class="filter-pill ${nf === n.id ? 'active' : ''}" data-action="filter-node" data-node="${esc(n.id)}">${roleTag} ${esc(n.name)}${n.domain ? ` (${esc(n.domain)})` : ''} (${cnt})</button>`;
-      }).join('')}
-    </div>
+        const label = `${roleTag} ${n.name}${n.domain ? ` (${n.domain})` : ''} (${cnt})`;
+        return `<option value="${esc(n.id)}"${nf === n.id ? ' selected' : ''}>${esc(label)}</option>`;
+      }).join('');
+      const nodePillsHtml = nodesList.map((n) => {
+        const cnt = countByNode.get(n.id) || 0;
+        const roleTag = n.role === 'exit' ? '[落地]' : (n.role === 'standby' ? '[备机]' : '[中转]');
+        return `<button class="filter-pill draggable-pill ${nf === n.id ? 'active' : ''}" draggable="true" data-drag-node-pill="${esc(n.id)}" data-action="filter-node" data-node="${esc(n.id)}" title="点击筛选 · 拖拽标签可自由调整机器显示顺序">${roleTag} ${esc(n.name)}${n.domain ? ` (${esc(n.domain)})` : ''} (${cnt})</button>`;
+      }).join('');
+      return `
+        <div class="node-filter-bar" data-filter-bar="inbounds">
+          <div class="node-filter-mobile">
+            <div class="node-filter-mobile-head">
+              <span>🖥 按所属服务器 (中转机 / 落地机) 筛选</span>
+              ${nodesList.length > 1 ? `<button type="button" class="node-reorder-trigger" data-action="open-reorder-nodes-modal">⇅ 调整顺序</button>` : ''}
+            </div>
+            <select class="node-filter-select" data-action="filter-node-select" aria-label="按所属服务器筛选">
+              <option value="all"${nf === 'all' ? ' selected' : ''}>全部服务器 (${state.inbounds.length})</option>
+              ${nodeOptionsHtml}
+            </select>
+          </div>
+          <div class="node-filter-desktop">
+            <span class="node-filter-label">🖥 按所属服务器 (中转机 / 落地机) 筛选:</span>
+            <button class="filter-pill ${nf === 'all' ? 'active' : ''}" data-action="filter-node" data-node="all">全部服务器 (${state.inbounds.length})</button>
+            ${nodePillsHtml}
+            ${nodesList.length > 1 ? `<button type="button" class="node-reorder-trigger" data-action="open-reorder-nodes-modal" title="拖拽标签或点击弹窗调整服务器顺序（与集群卡片实时同步）">⇅ 调整顺序</button>` : ''}
+          </div>
+        </div>
+      `;
+    })()}
 
     <div class="quick-bar">
       <span>⚡ 快捷添加:</span>
@@ -1577,16 +1622,46 @@ function renderRouting() {
       </div>
     </div>
 
-    <div class="node-filter-bar">
-      <span style="font-size:12px;font-weight:750;color:var(--muted);margin-right:4px">🖥 按中转服务器区分路由规则 (多机分栏管理):</span>
-      <button class="filter-pill ${rnf === 'all' ? 'active' : ''}" data-action="filter-routing-node" data-node="all">全部规则 (${allRules.length})</button>
-      <button class="filter-pill ${rnf === 'global' ? 'active' : ''}" data-action="filter-routing-node" data-node="global">🌐 全局通用规则 (${globalRulesCount})</button>
-      ${relayServers.map((n) => {
-        const cnt = allRules.filter((r) => resolveRuleOwnerNodeId(r) === n.id).length;
+    ${(() => {
+      const ruleCountByNode = new Map();
+      for (const r of allRules) {
+        const owner = resolveRuleOwnerNodeId(r);
+        if (owner) ruleCountByNode.set(owner, (ruleCountByNode.get(owner) || 0) + 1);
+      }
+      const routingOptsHtml = relayServers.map((n) => {
+        const cnt = ruleCountByNode.get(n.id) || 0;
         const rTag = n.role === 'exit' ? '[落地]' : '[中转]';
-        return `<button class="filter-pill ${rnf === n.id ? 'active' : ''}" data-action="filter-routing-node" data-node="${esc(n.id)}">${rTag} ${esc(n.name)}${n.domain ? ` (${esc(n.domain)})` : ''} (${cnt})</button>`;
-      }).join('')}
-    </div>
+        const label = `${rTag} ${n.name}${n.domain ? ` (${n.domain})` : ''} (${cnt})`;
+        return `<option value="${esc(n.id)}"${rnf === n.id ? ' selected' : ''}>${esc(label)}</option>`;
+      }).join('');
+      const routingPillsHtml = relayServers.map((n) => {
+        const cnt = ruleCountByNode.get(n.id) || 0;
+        const rTag = n.role === 'exit' ? '[落地]' : '[中转]';
+        return `<button class="filter-pill draggable-pill ${rnf === n.id ? 'active' : ''}" draggable="true" data-drag-node-pill="${esc(n.id)}" data-action="filter-routing-node" data-node="${esc(n.id)}" title="点击筛选 · 拖拽标签可调整机器顺序">${rTag} ${esc(n.name)}${n.domain ? ` (${esc(n.domain)})` : ''} (${cnt})</button>`;
+      }).join('');
+      return `
+        <div class="node-filter-bar" data-filter-bar="routing">
+          <div class="node-filter-mobile">
+            <div class="node-filter-mobile-head">
+              <span>🖥 按中转服务器区分路由规则</span>
+              ${relayServers.length > 1 ? `<button type="button" class="node-reorder-trigger" data-action="open-reorder-nodes-modal">⇅ 调整顺序</button>` : ''}
+            </div>
+            <select class="node-filter-select" data-action="filter-routing-node-select" aria-label="按中转服务器筛选路由规则">
+              <option value="all"${rnf === 'all' ? ' selected' : ''}>全部规则 (${allRules.length})</option>
+              <option value="global"${rnf === 'global' ? ' selected' : ''}>🌐 全局通用规则 (${globalRulesCount})</option>
+              ${routingOptsHtml}
+            </select>
+          </div>
+          <div class="node-filter-desktop">
+            <span class="node-filter-label">🖥 按中转服务器区分路由规则 (多机分栏管理):</span>
+            <button class="filter-pill ${rnf === 'all' ? 'active' : ''}" data-action="filter-routing-node" data-node="all">全部规则 (${allRules.length})</button>
+            <button class="filter-pill ${rnf === 'global' ? 'active' : ''}" data-action="filter-routing-node" data-node="global">🌐 全局通用规则 (${globalRulesCount})</button>
+            ${routingPillsHtml}
+            ${relayServers.length > 1 ? `<button type="button" class="node-reorder-trigger" data-action="open-reorder-nodes-modal" title="拖拽标签或点击弹窗调整服务器顺序">⇅ 调整顺序</button>` : ''}
+          </div>
+        </div>
+      `;
+    })()}
 
     <section class="panel">
       <div class="panel-head">
@@ -3082,6 +3157,15 @@ async function runBatchRelayProbe(targetInbounds, labelName = "当前列表") {
   let cursor = 0;
   const CONCURRENCY = 4;
 
+  let renderTimer = null;
+  const scheduleProbeRender = () => {
+    if (renderTimer) return;
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      render();
+    }, 250);
+  };
+
   const worker = async () => {
     while (cursor < groupEntries.length) {
       const idx = cursor++;
@@ -3099,7 +3183,7 @@ async function runBatchRelayProbe(targetInbounds, labelName = "当前列表") {
         if (res.ok) okCount += 1;
         else failCount += 1;
       }
-      render();
+      scheduleProbeRender();
     }
   };
 
@@ -3107,6 +3191,7 @@ async function runBatchRelayProbe(targetInbounds, labelName = "当前列表") {
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, groupEntries.length) }, () => worker()));
     toast(`✅ [${labelName}] 批量测速完成：${okCount}/${list.length} 畅通${failCount > 0 ? `，${failCount} 个异常` : ""}`, failCount > 0 && okCount === 0);
   } finally {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
     state._batchProbing = false;
     render();
   }
@@ -4217,124 +4302,195 @@ function openAggregateQrModal(filterNodeId = null) {
     });
   });
 }
-function _legacyOpenAggregateQrModalUnused(filterNodeId = null) {
-  if (filterNodeId !== null) {
-    state.aggQrNodeFilter = filterNodeId;
+async function persistClusterNodeOrder(nextIds, { silentToast = false } = {}) {
+  const currentNodes = getClusterNodesList();
+  if (!currentNodes.length || !Array.isArray(nextIds) || !nextIds.length) return;
+  const prevNodes = [...currentNodes];
+  const byId = new Map(currentNodes.map((n) => [n.id, n]));
+  const seen = new Set();
+  const reordered = [];
+  for (const id of nextIds) {
+    if (seen.has(id)) continue;
+    const item = byId.get(id);
+    if (item) {
+      seen.add(id);
+      reordered.push(item);
+    }
   }
-  const nf = state.aggQrNodeFilter || 'all';
-  const nodes = state.nodes && state.nodes.length ? state.nodes : [{ id: 'node_local', name: '主控本机 (Local Master)', role: 'relay', domain: state.settings?.webDomain || '' }];
-  const selectedNodeObj = nf !== 'all' ? nodes.find((n) => n.id === nf) : null;
-  const scopeLabel = selectedNodeObj ? `[${selectedNodeObj.name.replace(/\s*\(Local Master\)/, '')}${selectedNodeObj.domain ? ` · ${selectedNodeObj.domain}` : ''}]` : '全部服务器聚合';
+  for (const item of currentNodes) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      reordered.push(item);
+    }
+  }
+  const changed = reordered.some((n, i) => prevNodes[i]?.id !== n.id);
+  if (!changed) return;
 
-  const baseSubUrl = getBaseSubscriptionUrl();
-  const allSubUrl = nf !== 'all' ? `${baseSubUrl}?node=${encodeURIComponent(nf)}` : baseSubUrl;
-  const clashSubUrl = nf !== 'all' ? `${baseSubUrl}?format=clash&node=${encodeURIComponent(nf)}` : `${baseSubUrl}?format=clash`;
-  const singboxSubUrl = nf !== 'all' ? `${baseSubUrl}?format=singbox&node=${encodeURIComponent(nf)}` : `${baseSubUrl}?format=singbox`;
+  reordered.forEach((n, idx) => { n.sortOrder = idx; });
+  state.nodes = reordered;
+  if (state.overview && Array.isArray(state.overview.nodes)) {
+    state.overview.nodes = reordered;
+  }
+  render();
 
-  const allEnabledInbounds = state.inbounds.filter((i) => i.enable !== false && i.protocol !== 'direct');
-  const enabledNodes = nf === 'all'
-    ? allEnabledInbounds
-    : allEnabledInbounds.filter((i) => (i.nodeId || 'node_local') === nf);
+  try {
+    await api('/api/cluster/nodes/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ nodeIds: reordered.map((n) => n.id) })
+    });
+    if (!silentToast) {
+      toast('✅ 服务器顺序已保存（集群卡片与节点筛选已全局同步）');
+    }
+  } catch (err) {
+    state.nodes = prevNodes;
+    if (state.overview && Array.isArray(state.overview.nodes)) {
+      state.overview.nodes = prevNodes;
+    }
+    render();
+    toast(`保存服务器顺序失败: ${err.message}`, true);
+  }
+}
 
-  const flatLinks = enabledNodes.flatMap((inb) => (inb.links || []).map((l) => ({ inb, l })));
-  const allUrisText = flatLinks.map(({ l }) => l.uri).filter(Boolean).join('\n');
+function moveClusterNodeByDelta(nodeId, delta) {
+  const currentNodes = getClusterNodesList();
+  const idx = currentNodes.findIndex((n) => n.id === nodeId);
+  if (idx < 0) return;
+  const targetIdx = Math.max(0, Math.min(currentNodes.length - 1, idx + Number(delta || 0)));
+  if (targetIdx === idx) return;
+  const ids = currentNodes.map((n) => n.id);
+  const [moved] = ids.splice(idx, 1);
+  ids.splice(targetIdx, 0, moved);
+  persistClusterNodeOrder(ids);
+}
 
-  const allNodeCards = flatLinks
-    .map(({ inb, l }, idx) => {
-      const ownerNode = nodes.find((n) => n.id === (inb.nodeId || 'node_local'));
-      const srvName = (ownerNode?.name || inb.nodeName || '主控本机').replace(/\s*\(Local Master\)/, '');
-      const srvDomain = ownerNode?.domain || inb.nodeDomain || ownerNode?.host || '';
-      const rolePrefix = ownerNode?.role === 'exit' ? '落地' : '中转';
-      return `
-      <div class="qr-wall-card">
-        <div class="qr-wall-head">
-          <strong title="${esc(l.name)}">${esc(l.name)}</strong>
-          <span class="tag">${esc(inb.protocol.toUpperCase())} :${inb.port}</span>
+function reorderClusterNodeRelative(dragId, targetId) {
+  if (!dragId || !targetId || dragId === targetId) return;
+  const currentNodes = getClusterNodesList();
+  const ids = currentNodes.map((n) => n.id);
+  const fromIdx = ids.indexOf(dragId);
+  const toIdx = ids.indexOf(targetId);
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+  const [moved] = ids.splice(fromIdx, 1);
+  ids.splice(toIdx, 0, moved);
+  persistClusterNodeOrder(ids);
+}
+
+function openReorderNodesModal() {
+  const nodes = getClusterNodesList();
+  if (nodes.length <= 1) {
+    toast('当前仅有 1 台服务器，无需调整顺序');
+    return;
+  }
+  const countByNode = new Map();
+  for (const inb of state.inbounds || []) {
+    const nid = inb.nodeId || 'node_local';
+    countByNode.set(nid, (countByNode.get(nid) || 0) + 1);
+  }
+  let draftOrder = nodes.map((n) => n.id);
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+
+  const renderListHtml = () => draftOrder.map((id, idx) => {
+    const n = byId.get(id);
+    if (!n) return '';
+    const roleTag = n.role === 'exit' ? '[落地]' : (n.role === 'standby' ? '[备机]' : '[中转]');
+    const cnt = n.inboundsCount !== undefined ? n.inboundsCount : (countByNode.get(n.id) || 0);
+    return `
+      <div class="reorder-node-item" draggable="true" data-modal-node-id="${esc(n.id)}">
+        <div class="reorder-node-main">
+          <span class="node-drag-handle" title="拖拽调整顺序">⋮⋮</span>
+          <span class="reorder-node-idx">${idx + 1}</span>
+          <div class="reorder-node-info">
+            <b>${roleTag} ${esc(n.name)}</b>
+            <small>${esc(n.domain || n.host || '')} · ${cnt} 个入站节点</small>
+          </div>
         </div>
-        <div class="qr-wall-sub" style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-          <span class="tag ${ownerNode?.role === 'exit' ? 'tls' : 'relay'}" style="font-size:10.5px">🖥 ${rolePrefix}: ${esc(srvName)}${srvDomain ? ` (${esc(srvDomain)})` : ''}</span>
-          ${l.clientName ? `<small class="muted">用户: ${esc(l.clientName)}</small>` : ''}
+        <div class="reorder-node-btns">
+          <button type="button" data-reorder-op="top" data-id="${esc(n.id)}" title="置顶" ${idx === 0 ? 'disabled' : ''}>⤒</button>
+          <button type="button" data-reorder-op="up" data-id="${esc(n.id)}" title="上移" ${idx === 0 ? 'disabled' : ''}>↑</button>
+          <button type="button" data-reorder-op="down" data-id="${esc(n.id)}" title="下移" ${idx === draftOrder.length - 1 ? 'disabled' : ''}>↓</button>
         </div>
-        <div class="qr-wall-actions">
-          <button class="primary" data-copy="${esc(l.uri)}">📋 复制链接</button>
-          <button data-qr-inline="wall-qr-${idx}" data-qr-text="${esc(l.uri)}">📱 展开二维码</button>
-        </div>
-        <div id="wall-qr-${idx}" class="subscription-qr hidden"></div>
       </div>
     `;
-    })
-    .join('');
+  }).join('');
 
-  openModal(
-    '全节点聚合订阅与二维码中心 (支持按服务器独立区分)',
-    `${scopeLabel} · 共 ${enabledNodes.length} 个启用节点 (${flatLinks.length} 条连接)`,
-    `
+  openModal('全局服务器显示顺序管理', '自定义调整机器位置 (集群卡片 & 节点筛选同步)', `
     <div class="stack">
-      <div class="node-filter-bar" style="margin-bottom:4px">
-        <span style="font-size:12px;font-weight:750;color:var(--muted);margin-right:4px">🖥 按所属服务器区分订阅与二维码:</span>
-        <button type="button" class="filter-pill ${nf === 'all' ? 'active' : ''}" data-action="filter-agg-qr-node" data-node="all">🌐 全部服务器聚合 (${allEnabledInbounds.length})</button>
-        ${nodes.filter((n) => n.role !== 'standby').map((n) => {
-          const cnt = allEnabledInbounds.filter((i) => (i.nodeId || 'node_local') === n.id).length;
-          const rTag = n.role === 'exit' ? '[落地]' : '[中转]';
-          return `<button type="button" class="filter-pill ${nf === n.id ? 'active' : ''}" data-action="filter-agg-qr-node" data-node="${esc(n.id)}">${rTag} ${esc(n.name.replace(/\s*\(Local Master\)/, ''))}${n.domain ? ` (${esc(n.domain)})` : ''} (${cnt})</button>`;
-        }).join('')}
-      </div>
-
-      <div class="section-title" style="margin-top:0">一、聚合订阅链接 — 当前范围：${esc(scopeLabel)} (点击可复制或展开二维码)</div>
-      <div class="qr-wall-grid">
-        <div class="qr-wall-card">
-          <div class="qr-wall-head">
-            <strong>通用 Base64 聚合订阅</strong>
-            <span class="tag">Base64</span>
-          </div>
-          <div class="qr-wall-sub">v2rayN / Shadowrocket / v2rayNG / NekoBox</div>
-          <code style="font-size:11px;color:var(--primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(allSubUrl)}</code>
-          <div class="qr-wall-actions">
-            <button class="primary" data-copy="${esc(allSubUrl)}">📋 复制通用订阅</button>
-            <button data-qr-inline="agg-qr-b64" data-qr-text="${esc(allSubUrl)}">📱 展开二维码</button>
-          </div>
-          <div id="agg-qr-b64" class="subscription-qr hidden"></div>
-        </div>
-
-        <div class="qr-wall-card">
-          <div class="qr-wall-head">
-            <strong>Clash / Mihomo 智能分流</strong>
-            <span class="tag tls">Clash</span>
-          </div>
-          <div class="qr-wall-sub">内置 AI 专线 / 外贸 Google / 自动测速策略组</div>
-          <code style="font-size:11px;color:var(--primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(clashSubUrl)}</code>
-          <div class="qr-wall-actions">
-            <button class="primary" data-copy="${esc(clashSubUrl)}">📋 复制 Clash 订阅</button>
-            <button data-qr-inline="agg-qr-clash" data-qr-text="${esc(clashSubUrl)}">📱 展开二维码</button>
-          </div>
-          <div id="agg-qr-clash" class="subscription-qr hidden"></div>
-        </div>
-
-        <div class="qr-wall-card">
-          <div class="qr-wall-head">
-            <strong>Sing-box JSON 聚合订阅</strong>
-            <span class="tag relay">Sing-box</span>
-          </div>
-          <div class="qr-wall-sub">SFI / SFA / SFM 客户端直接导入</div>
-          <code style="font-size:11px;color:var(--primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(singboxSubUrl)}</code>
-          <div class="qr-wall-actions">
-            <button class="primary" data-copy="${esc(singboxSubUrl)}">📋 复制 Sing-box 订阅</button>
-            <button data-qr-inline="agg-qr-sb" data-qr-text="${esc(singboxSubUrl)}">📱 展开二维码</button>
-          </div>
-          <div id="agg-qr-sb" class="subscription-qr hidden"></div>
-        </div>
-      </div>
-
-      <div class="section-title" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-        <span>二、单节点独立链接与二维码 (${esc(scopeLabel)} · 共 ${flatLinks.length} 条连接)</span>
-        ${allUrisText ? `<button type="button" class="primary" data-copy="${esc(allUrisText)}" style="min-height:28px;padding:4px 10px;font-size:12px">📋 一键复制当前所选全部节点链接 (${flatLinks.length} 条)</button>` : ''}
-      </div>
-      <div class="qr-wall-grid">
-        ${allNodeCards || '<div class="empty" style="grid-column:1/-1"><b>当前所选服务器下暂无已启用的入站节点</b><span>可切换上方服务器筛选标签，或在【入站节点管理】创建节点</span></div>'}
+      <p class="muted" style="margin:0;font-size:12.5px">
+        支持鼠标拖拽或点击右侧 <b>⤒ / ↑ / ↓</b> 按钮自由排序，保存后将在 <b>中转与落地集群卡片</b>、<b>入站服务器筛选 (桌面标签 / 手机下拉菜单)</b> 与 <b>路由筛选</b> 处实时同步生效。
+      </p>
+      <div id="reorder-node-list" class="reorder-node-list">${renderListHtml()}</div>
+      <div class="form-actions" style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button type="button" data-close>取消</button>
+        <button type="button" id="save-reorder-nodes-btn" class="primary">✓ 保存机器顺序</button>
       </div>
     </div>
-    `
-  );
+  `);
+
+  const listEl = $('#reorder-node-list');
+  let modalDragId = null;
+  const rerenderList = () => {
+    if (listEl) listEl.innerHTML = renderListHtml();
+  };
+
+  listEl?.addEventListener('click', (e) => {
+    const opBtn = e.target.closest('button[data-reorder-op]');
+    if (!opBtn) return;
+    const id = opBtn.dataset.id;
+    const op = opBtn.dataset.reorderOp;
+    const idx = draftOrder.indexOf(id);
+    if (idx < 0) return;
+    if (op === 'top' && idx > 0) {
+      draftOrder.splice(idx, 1);
+      draftOrder.unshift(id);
+      rerenderList();
+    } else if (op === 'up' && idx > 0) {
+      [draftOrder[idx - 1], draftOrder[idx]] = [draftOrder[idx], draftOrder[idx - 1]];
+      rerenderList();
+    } else if (op === 'down' && idx < draftOrder.length - 1) {
+      [draftOrder[idx], draftOrder[idx + 1]] = [draftOrder[idx + 1], draftOrder[idx]];
+      rerenderList();
+    }
+  });
+
+  listEl?.addEventListener('dragstart', (e) => {
+    const item = e.target.closest('.reorder-node-item[data-modal-node-id]');
+    if (!item) return;
+    modalDragId = item.dataset.modalNodeId;
+    item.classList.add('dragging');
+    try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', modalDragId); } catch {}
+  });
+  listEl?.addEventListener('dragover', (e) => {
+    const item = e.target.closest('.reorder-node-item[data-modal-node-id]');
+    if (!item || !modalDragId || item.dataset.modalNodeId === modalDragId) return;
+    e.preventDefault();
+    listEl.querySelectorAll('.reorder-node-item.drag-over').forEach((el) => el.classList.remove('drag-over'));
+    item.classList.add('drag-over');
+  });
+  listEl?.addEventListener('drop', (e) => {
+    const item = e.target.closest('.reorder-node-item[data-modal-node-id]');
+    if (!item || !modalDragId) return;
+    e.preventDefault();
+    const targetId = item.dataset.modalNodeId;
+    if (targetId && targetId !== modalDragId) {
+      const fromIdx = draftOrder.indexOf(modalDragId);
+      const toIdx = draftOrder.indexOf(targetId);
+      if (fromIdx >= 0 && toIdx >= 0) {
+        const [moved] = draftOrder.splice(fromIdx, 1);
+        draftOrder.splice(toIdx, 0, moved);
+        rerenderList();
+      }
+    }
+    modalDragId = null;
+  });
+  listEl?.addEventListener('dragend', () => {
+    modalDragId = null;
+    listEl.querySelectorAll('.dragging, .drag-over').forEach((el) => el.classList.remove('dragging', 'drag-over'));
+  });
+
+  $('#save-reorder-nodes-btn')?.addEventListener('click', async () => {
+    closeModal();
+    await persistClusterNodeOrder(draftOrder);
+  });
 }
 
 function openOutboundModal(existing = null) {
@@ -5313,6 +5469,12 @@ document.addEventListener('click', async (e) => {
       toast(`✓ 已完成回切: ${res.dns?.message || '流量已切回主力中转机'}`);
       load('cluster');
     }
+    else if (action === 'open-reorder-nodes-modal') {
+      openReorderNodesModal();
+    }
+    else if (action === 'move-cluster-node') {
+      moveClusterNodeByDelta(actEl.dataset.id, Number(actEl.dataset.dir || 0));
+    }
     else if (action === 'filter-node') {
       state.nodeFilter = actEl.dataset.node || 'all';
       render();
@@ -6093,7 +6255,109 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+// Lazy-populate inline outbound <select> options on demand (avoids rendering 9,000+ <option> DOM nodes)
+function populateLazyOutboundSelect(sel) {
+  if (!sel || sel.dataset.lazyOutbounds !== '1') return;
+  const cur = sel.dataset.currentOutbound || sel.value || 'default';
+  const finalTag = state.routing?.final || 'direct';
+  const customOutbounds = (state.outbounds || []).filter((o) => !o.builtin);
+  const opts = [
+    `<option value="default">默认全局路由 (${esc(finalTag)})</option>`,
+    `<option value="direct">direct (本地直连)</option>`,
+    ...customOutbounds.map((o) => `<option value="${esc(o.tag)}">⇄ ${esc(o.remark || o.tag)} (${esc(o.server)}:${esc(o.port)})</option>`),
+    `<option value="block">block (黑洞拦截)</option>`
+  ];
+  sel.innerHTML = opts.join('');
+  sel.value = cur;
+  delete sel.dataset.lazyOutbounds;
+}
+document.addEventListener('focusin', (e) => {
+  if (e.target?.matches?.('select[data-lazy-outbounds="1"]')) populateLazyOutboundSelect(e.target);
+});
+document.addEventListener('pointerdown', (e) => {
+  if (e.target?.matches?.('select[data-lazy-outbounds="1"]')) populateLazyOutboundSelect(e.target);
+});
+
+// HTML5 Drag-and-Drop for Cluster Cards & Server Filter Pills (synced globally)
+let _activeDragNodeId = null;
+let _activeDragKind = null;
+document.addEventListener('dragstart', (e) => {
+  const pill = e.target.closest?.('.filter-pill[data-drag-node-pill]');
+  const card = !pill ? e.target.closest?.('.node-card[data-node-card-id]') : null;
+  if (pill) {
+    _activeDragNodeId = pill.dataset.dragNodePill;
+    _activeDragKind = 'pill';
+    state._isDragging = true;
+    pill.classList.add('dragging');
+    try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', _activeDragNodeId); } catch {}
+    return;
+  }
+  if (card) {
+    if (e.target.closest?.('button, a, input, select, textarea, code')) {
+      e.preventDefault();
+      return;
+    }
+    _activeDragNodeId = card.dataset.nodeCardId;
+    _activeDragKind = 'card';
+    state._isDragging = true;
+    card.classList.add('dragging');
+    try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', _activeDragNodeId); } catch {}
+  }
+});
+document.addEventListener('dragover', (e) => {
+  if (!_activeDragNodeId) return;
+  if (_activeDragKind === 'pill') {
+    const pill = e.target.closest?.('.filter-pill[data-drag-node-pill]');
+    if (!pill || pill.dataset.dragNodePill === _activeDragNodeId) return;
+    e.preventDefault();
+    $$('.filter-pill.drag-over').forEach((el) => el.classList.remove('drag-over'));
+    pill.classList.add('drag-over');
+  } else if (_activeDragKind === 'card') {
+    const card = e.target.closest?.('.node-card[data-node-card-id]');
+    if (!card || card.dataset.nodeCardId === _activeDragNodeId) return;
+    e.preventDefault();
+    $$('.node-card.drag-over').forEach((el) => el.classList.remove('drag-over'));
+    card.classList.add('drag-over');
+  }
+});
+document.addEventListener('drop', (e) => {
+  if (!_activeDragNodeId) return;
+  const dragId = _activeDragNodeId;
+  let targetId = null;
+  if (_activeDragKind === 'pill') {
+    const pill = e.target.closest?.('.filter-pill[data-drag-node-pill]');
+    if (pill) { e.preventDefault(); targetId = pill.dataset.dragNodePill; }
+  } else if (_activeDragKind === 'card') {
+    const card = e.target.closest?.('.node-card[data-node-card-id]');
+    if (card) { e.preventDefault(); targetId = card.dataset.nodeCardId; }
+  }
+  _activeDragNodeId = null;
+  _activeDragKind = null;
+  state._isDragging = false;
+  $$('.dragging, .drag-over').forEach((el) => el.classList.remove('dragging', 'drag-over'));
+  if (targetId && targetId !== dragId) {
+    reorderClusterNodeRelative(dragId, targetId);
+  }
+});
+document.addEventListener('dragend', () => {
+  if (!_activeDragNodeId && !state._isDragging) return;
+  _activeDragNodeId = null;
+  _activeDragKind = null;
+  state._isDragging = false;
+  $$('.dragging, .drag-over').forEach((el) => el.classList.remove('dragging', 'drag-over'));
+});
+
 document.addEventListener('change', async (e) => {
+  if (e.target.dataset?.action === 'filter-node-select') {
+    state.nodeFilter = e.target.value || 'all';
+    render();
+    return;
+  }
+  if (e.target.dataset?.action === 'filter-routing-node-select') {
+    state.routingNodeFilter = e.target.value || 'all';
+    render();
+    return;
+  }
   if (e.target.dataset?.action === 'inline-outbound-select') {
     const inbId = e.target.dataset.id;
     const outboundTag = e.target.value;
@@ -6134,17 +6398,37 @@ document.addEventListener('change', async (e) => {
   }
 });
 
-document.addEventListener('input', (e) => {
+let _imeComposing = false;
+let _searchDebounceTimer = null;
+function applySearchRender(selector, value, caretPos) {
+  render();
+  const nextInput = $(selector);
+  if (nextInput) {
+    nextInput.focus();
+    if (typeof caretPos === 'number') {
+      try { nextInput.setSelectionRange(caretPos, caretPos); } catch {}
+    }
+  }
+}
+document.addEventListener('compositionstart', () => { _imeComposing = true; });
+document.addEventListener('compositionend', (e) => {
+  _imeComposing = false;
+  if (e.target?.id === 'subcenter-search') {
+    state.subSearch = e.target.value;
+    applySearchRender('#subcenter-search', e.target.value, e.target.selectionStart);
+  } else if (e.target?.matches?.('[data-search]')) {
+    state.search = e.target.value;
+    applySearchRender('[data-search]', e.target.value, e.target.selectionStart);
+  }
+});
 
+document.addEventListener('input', (e) => {
   if (e.target.id === 'subcenter-search') {
     state.subSearch = e.target.value;
+    if (_imeComposing) return;
     const pos = e.target.selectionStart;
-    render();
-    const nextInput = $('#subcenter-search');
-    if (nextInput) {
-      nextInput.focus();
-      try { nextInput.setSelectionRange(pos, pos); } catch {}
-    }
+    clearTimeout(_searchDebounceTimer);
+    _searchDebounceTimer = setTimeout(() => applySearchRender('#subcenter-search', state.subSearch, pos), 120);
     return;
   }
   if (e.target.id === 'subcenter-group-filter') {
@@ -6160,13 +6444,10 @@ document.addEventListener('input', (e) => {
 
   if (e.target.matches('[data-search]')) {
     state.search = e.target.value;
+    if (_imeComposing) return;
     const pos = e.target.selectionStart;
-    render();
-    const nextInput = $('[data-search]');
-    if (nextInput) {
-      nextInput.focus();
-      nextInput.setSelectionRange(pos, pos);
-    }
+    clearTimeout(_searchDebounceTimer);
+    _searchDebounceTimer = setTimeout(() => applySearchRender('[data-search]', state.search, pos), 120);
   }
 });
 
@@ -6663,6 +6944,7 @@ $('#sidebar-scrim')?.addEventListener('click', () => $('#app').classList.remove(
       !isEditingField &&
       !recentlyScrolled &&
       !hasOpenInlineQr &&
+      !state._isDragging &&
       ['overview', 'cluster', 'inbounds', 'outbounds', 'subcenter'].includes(state.page)
     ) {
       load(state.page, { silent: true });

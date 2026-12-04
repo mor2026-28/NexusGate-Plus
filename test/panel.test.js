@@ -4009,7 +4009,7 @@ test('34. v1.0.14 Remote Relay (vm备用 / dmit 120dao) Migration Isolation, Mas
 
     const jsRes = await req(`${prefix}/api/cluster/nexus-agent.js`);
     assert.equal(jsRes.status, 200);
-    assert.ok(jsRes.text.includes('1.0.25'), 'nexus-agent.js must be v1.0.25');
+    assert.ok(jsRes.text.includes('1.0.26'), 'nexus-agent.js must be v1.0.26');
   }
 
   // 2. Issue a valid Let's Encrypt-like CA cert for Master Panel (zz.vponlive.com) and bind it to Master Panel
@@ -5264,4 +5264,112 @@ test('44. v1.0.25 Clash / Surge / Sing-box Smart Routing Rules (DNS enable:true,
   const directRule = sbJson.route.rules.find((r) => r.outbound === 'direct' && Array.isArray(r.domain_suffix));
   assert.ok(directRule && directRule.domain_suffix.length >= 100, 'Sing-box direct rule must include 100+ domestic domains');
   assert.ok(directRule.domain_suffix.includes('douyin.com') && directRule.domain_suffix.includes('alipay.com') && directRule.domain_suffix.includes('wechat.com'));
+});
+
+
+test('45. v1.0.26 Server Reorder API & Persistence + Gzip/ETag/304 Static & API Compression + Mobile Dropdown & Lazy-Select Frontend Verification', async () => {
+  const basePath = store.state.settings.webBasePath === '/' ? '' : store.state.settings.webBasePath;
+  const origNodeIds = (store.state.nodes || []).map((n) => n.id);
+
+  // 1. Add 3 distinct test nodes so we can verify custom reordering
+  const n1 = await req(`${basePath}/api/cluster/nodes`, {
+    method: 'POST',
+    body: JSON.stringify({ name: 'Reorder-HK-01', role: 'relay', host: '10.99.1.1', domain: 'rhk1.example.com' })
+  });
+  const n2 = await req(`${basePath}/api/cluster/nodes`, {
+    method: 'POST',
+    body: JSON.stringify({ name: 'Reorder-JP-02', role: 'exit', host: '10.99.1.2' })
+  });
+  const n3 = await req(`${basePath}/api/cluster/nodes`, {
+    method: 'POST',
+    body: JSON.stringify({ name: 'Reorder-SG-03', role: 'standby', host: '10.99.1.3', domain: 'rsg3.example.com' })
+  });
+  assert.equal(n1.status, 201);
+  assert.equal(n2.status, 201);
+  assert.equal(n3.status, 201);
+  const id1 = n1.json.node.id;
+  const id2 = n2.json.node.id;
+  const id3 = n3.json.node.id;
+
+  // 2. Empty reorder request must return 400
+  const badReorder = await req(`${basePath}/api/cluster/nodes/reorder`, {
+    method: 'POST',
+    body: JSON.stringify({ nodeIds: [] })
+  });
+  assert.equal(badReorder.status, 400);
+
+  // 3. Reorder nodes: put id3 first, id1 second, omit id2 to verify omitted nodes are preserved safely
+  const reorderRes = await req(`${basePath}/api/cluster/nodes/reorder`, {
+    method: 'POST',
+    body: JSON.stringify({ nodeIds: [id3, id1, ...origNodeIds] })
+  });
+  assert.equal(reorderRes.status, 200);
+  assert.equal(reorderRes.json.ok, true);
+  assert.equal(reorderRes.json.nodeIds[0], id3);
+  assert.equal(reorderRes.json.nodeIds[1], id1);
+  assert.equal(reorderRes.json.nodeIds[reorderRes.json.nodeIds.length - 1], id2);
+
+  // 4. Verify GET /api/cluster/nodes & GET /api/inbounds return exact persisted order
+  const clGet = await req(`${basePath}/api/cluster/nodes`);
+  assert.equal(clGet.status, 200);
+  assert.deepEqual(clGet.json.nodes.map((n) => n.id), reorderRes.json.nodeIds);
+
+  const inbGet = await req(`${basePath}/api/inbounds`);
+  assert.equal(inbGet.status, 200);
+  assert.deepEqual(inbGet.json.nodes.map((n) => n.id), reorderRes.json.nodeIds);
+
+  // 5. Verify disk persistence (nexusgate.json) retains exact order and sortOrder
+  const savedDb = JSON.parse(fs.readFileSync(process.env.NG_DATA_FILE, 'utf8'));
+  assert.deepEqual(savedDb.nodes.map((n) => n.id), reorderRes.json.nodeIds);
+  assert.equal(savedDb.nodes[0].sortOrder, 0);
+  assert.equal(savedDb.nodes[savedDb.nodes.length - 1].sortOrder, savedDb.nodes.length - 1);
+
+  // 6. Verify HTTP Gzip compression + ETag + 304 Not Modified on static assets & JSON APIs
+  const zlib = require('node:zlib');
+  const parsedBase = new URL(baseUrl);
+  const rawFetch = (reqPath, extraHeaders = {}) => new Promise((resolve, reject) => {
+    const r = http.request({
+      hostname: parsedBase.hostname,
+      port: Number(parsedBase.port),
+      path: reqPath,
+      method: 'GET',
+      headers: { 'accept-encoding': 'gzip', ...extraHeaders }
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+
+  const jsGzip = await rawFetch(`${basePath}/app.js?v=1.0.26`);
+  assert.equal(jsGzip.status, 200);
+  assert.equal(jsGzip.headers['content-encoding'], 'gzip', 'app.js must be gzip-compressed');
+  assert.ok(String(jsGzip.headers['cache-control']).includes('immutable'), 'versioned app.js must be immutable-cached');
+  assert.ok(jsGzip.headers['etag'], 'app.js must include ETag');
+  const jsPlain = zlib.gunzipSync(jsGzip.buf).toString('utf8');
+  assert.ok(jsGzip.buf.length < jsPlain.length * 0.35, `app.js gzip ratio should save >65% (got ${jsGzip.buf.length} vs ${jsPlain.length})`);
+
+  const js304 = await rawFetch(`${basePath}/app.js?v=1.0.26`, { 'if-none-match': jsGzip.headers['etag'] });
+  assert.equal(js304.status, 304, 'Matching If-None-Match must return 304 Not Modified');
+
+  const htmlGzip = await rawFetch(`${basePath}/`);
+  assert.equal(htmlGzip.status, 200);
+  assert.equal(htmlGzip.headers['cache-control'], 'no-store');
+  assert.equal(htmlGzip.headers['content-encoding'], 'gzip');
+
+  const apiGzip = await rawFetch(`${basePath}/api/cluster/nodes`, { cookie });
+  assert.equal(apiGzip.status, 200);
+  assert.equal(apiGzip.headers['content-encoding'], 'gzip', 'JSON API (>1KB) must be gzip-compressed');
+  const parsedApi = JSON.parse(zlib.gunzipSync(apiGzip.buf).toString('utf8'));
+  assert.equal(parsedApi.nodes.length, reorderRes.json.nodeIds.length);
+
+  // 7. Verify frontend features in app.js
+  assert.ok(jsPlain.includes('filter-node-select'), 'Mobile inbound server dropdown must exist');
+  assert.ok(jsPlain.includes('filter-routing-node-select'), 'Mobile routing server dropdown must exist');
+  assert.ok(jsPlain.includes('openReorderNodesModal'), 'Reorder nodes modal must exist');
+  assert.ok(jsPlain.includes('data-lazy-outbounds="1"'), 'Lazy-populated outbound select must exist');
+  assert.ok(jsPlain.includes('compositionstart'), 'IME-safe search debounce must exist');
+  assert.ok(!jsPlain.includes('_legacyOpenAggregateQrModalUnused'), 'Legacy dead code must be removed');
 });
