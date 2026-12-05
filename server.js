@@ -86,7 +86,7 @@ const {
   restoreBackupCertificatesToDisk
 } = require('./lib/zip');
 
-const VERSION = '1.0.27';
+const VERSION = '1.0.28';
 const APP_ROOT = __dirname;
 const PUBLIC_DIR = path.join(APP_ROOT, 'public');
 const DATA_FILE = process.env.NG_DATA_FILE || path.join(APP_ROOT, 'data', 'nexusgate.json');
@@ -3456,6 +3456,16 @@ async function handleRequest(req, res) {
         }
         if (body.singboxBin !== undefined) s.singboxBin = String(body.singboxBin).trim();
         if (body.singboxLogLevel !== undefined) s.singboxLogLevel = String(body.singboxLogLevel).trim();
+        if (body.directDomainStrategy !== undefined) {
+          const allowedDs = ['prefer_ipv4', 'ipv4_only', 'as_is', 'prefer_ipv6', 'ipv6_only'];
+          const nextDs = String(body.directDomainStrategy).trim();
+          if (allowedDs.includes(nextDs)) {
+            s.directDomainStrategy = nextDs;
+            if (!st.dns) st.dns = {};
+            st.dns.strategy = nextDs;
+          }
+        }
+        if (body.subBlockQuic !== undefined) s.subBlockQuic = Boolean(body.subBlockQuic);
         if (body.autoApplyConfig !== undefined) s.autoApplyConfig = Boolean(body.autoApplyConfig);
         if (body.pureMasterMode !== undefined) {
           const nextPure = Boolean(body.pureMasterMode);

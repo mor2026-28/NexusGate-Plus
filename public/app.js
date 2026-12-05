@@ -543,7 +543,7 @@ function setPage(page) {
     guide: '容灾与集群教程'
   };
   $('#page-title').textContent = titles[page] || '控制台';
-  $('#breadcrumb').textContent = `NexusGate Plus · v1.0.27 / ${titles[page] || ''}`;
+  $('#breadcrumb').textContent = `NexusGate Plus · v1.0.28 / ${titles[page] || ''}`;
   if (pageChanged) {
     state.search = '';
     window.scrollTo(0, 0);
@@ -631,7 +631,7 @@ function renderOverview() {
     <section class="cluster-hub-banner">
       <div class="cluster-hub-left">
         <div class="cluster-hub-title">
-          <span class="tag">NexusGate Plus v1.0.27</span>
+          <span class="tag">NexusGate Plus v1.0.28</span>
           <span>分布式中转与共享落地主控中心</span>
         </div>
         <p class="cluster-hub-desc">一主控统管全部中转机（各自独立域名）与无域名共享落地 SS 节点池；支持多台 3x-ui 数据无损归并，主力中转故障时一键切换备用机与 Cloudflare 解析 IP。</p>
@@ -2899,6 +2899,21 @@ function renderSettings() {
               <option value="error"${selected('error', s.singboxLogLevel)}>error (仅记录错误)</option>
               <option value="debug"${selected('debug', s.singboxLogLevel)}>debug (调试模式)</option>
             </select>
+          </label>
+
+          <div class="section-title">⚡ 移动端 APP 秒开与协议栈加速（全可开关 · 零副作用）</div>
+          <label class="wide">
+            落地直连出站 IP 解析策略 (directDomainStrategy · 解决落地机 IPv6 绕路/黑洞导致的 APP 冷启动慢)
+            <select name="directDomainStrategy">
+              <option value="prefer_ipv4"${selected('prefer_ipv4', s.directDomainStrategy || state.dns?.strategy || 'prefer_ipv4')}>prefer_ipv4 (推荐 · 优先走 IPv4，无 IPv4 时自动回退 IPv6)</option>
+              <option value="ipv4_only"${selected('ipv4_only', s.directDomainStrategy || state.dns?.strategy)}>ipv4_only (强制纯 IPv4 · 彻底杜绝残缺 IPv6 落地机超时)</option>
+              <option value="as_is"${selected('as_is', s.directDomainStrategy || state.dns?.strategy)}>as_is (保持系统默认 · 不干预双栈选择)</option>
+              <option value="prefer_ipv6"${selected('prefer_ipv6', s.directDomainStrategy || state.dns?.strategy)}>prefer_ipv6 (优先走 IPv6 · 仅优质双栈原生 IPv6 机选用)</option>
+            </select>
+          </label>
+          <label class="wide" style="flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;padding:10px 12px;border-radius:9px;background:var(--accent-soft, rgba(59,130,246,0.08));border:1px solid color-mix(in srgb,var(--accent, #3b82f6) 28%,var(--line))">
+            <input type="checkbox" name="subBlockQuic" style="width:16px;min-height:16px" ${s.subBlockQuic ? 'checked' : ''}>
+            <span><b>客户端订阅本地屏蔽 QUIC (UDP 443 → REJECT)</b>（默认关闭；开启后 Clash / Sing-box / Surge 客户端 0ms 本地回退 HTTPS TCP，加速手机端 FB/IG/TikTok/TG 首屏秒开，不影响网页与谷歌登录弹窗，也不影响 Hysteria2 节点本身）</span>
           </label>
 
 
@@ -6864,6 +6879,7 @@ document.addEventListener('submit', async (e) => {
         ...data,
         strictBasePath: form.querySelector('[name="strictBasePath"]')?.checked || false,
         pureMasterMode: form.querySelector('[name="pureMasterMode"]')?.checked || false,
+        subBlockQuic: form.querySelector('[name="subBlockQuic"]')?.checked || false,
         masterAutoTakeover: takeoverSel !== 'manual',
         masterAutoTakeoverMinutes: takeoverSel !== 'manual' ? Number(takeoverSel || 3) : Number(state.settings?.masterAutoTakeoverMinutes || 3)
       };

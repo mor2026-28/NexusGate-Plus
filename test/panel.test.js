@@ -5489,3 +5489,113 @@ test('46. v1.0.27 Accurate Node Status Lifecycle (Pending Red -> Agent Heartbeat
   assert.ok(appJs.includes('node-status-pill offline') && appJs.includes('已离线'), 'Frontend must render 已离线 red pill');
   assert.ok(appJs.includes("((isPending || isOffline) ? 'error' : 'stopped')"), 'Frontend must use red .live-dot.error for pending & offline nodes');
 });
+
+
+test('47. v1.0.28 directDomainStrategy (IPv4-first Anti-Blackhole), Built-in Toggleable QUIC Block Rule & Client Subscription QUIC Block E2E Verification', async () => {
+  const basePath = store.state.settings.webBasePath === '/' ? '' : store.state.settings.webBasePath;
+  const { buildSingboxConfig } = require('../lib/singbox');
+  const { compileNodeSingboxConfig } = require('../lib/cluster');
+  const { formatSubscription } = require('../lib/subscriptions');
+
+  // 1) Verify built-in rule_quic_block exists in defaultState() AND auto-migrates from v1.0.27 state.json
+  const { defaultState, Store } = require('../lib/store');
+  const defSt = defaultState(true);
+  const quicRule = (defSt.routing?.rules || []).find((r) => r.id === 'rule_quic_block');
+  assert.ok(quicRule, 'Built-in rule_quic_block must exist in defaultState routing rules');
+  assert.equal(quicRule.enabled, false, 'rule_quic_block must default to disabled for zero-surprise upgrade');
+  assert.deepEqual(quicRule.protocol, ['quic']);
+  assert.equal(quicRule.outbound, 'block');
+  assert.equal(defSt.settings.directDomainStrategy, 'prefer_ipv4');
+  assert.equal(defSt.settings.subBlockQuic, false);
+
+  // Verify live upgrade migration from a v1.0.27 state file (without rule_quic_block or directDomainStrategy)
+  const tmpMigFile = path.join(os.tmpdir(), `ng_v1028_mig_${Date.now()}.json`);
+  fs.writeFileSync(tmpMigFile, JSON.stringify({
+    version: 1.0,
+    admin: { username: 'ng_admin', passwordHash: 'x' },
+    settings: { webPort: 2053, webBasePath: '/' },
+    dns: { strategy: 'prefer_ipv4' },
+    routing: { final: 'direct', rules: [{ id: 'rule_sniff', action: 'sniff', enabled: true }] }
+  }));
+  const migStore = new Store(tmpMigFile);
+  assert.ok(migStore.state.routing.rules.some((r) => r.id === 'rule_quic_block' && r.enabled === false), 'Upgrade migration must inject disabled rule_quic_block');
+  assert.equal(migStore.state.settings.directDomainStrategy, 'prefer_ipv4');
+  try { fs.rmSync(tmpMigFile, { force: true }); } catch {}
+
+  // 2) Multi-node & multi-route simulation (CN2 GIA Relay -> US 163 Landing with Hysteria2 + JP SoftBank Node)
+  const mockClusterState = {
+    settings: { directDomainStrategy: 'prefer_ipv4', singboxLogLevel: 'warn', subBlockQuic: false, subToken: 'tok_test_123456789012' },
+    dns: { strategy: 'prefer_ipv4' },
+    nodes: [
+      { id: 'node_local', name: 'CN2-GIA-Relay', role: 'relay', isLocal: true, publicIPv4: '198.51.100.1' },
+      { id: 'node_us_landing', name: 'US-163-Landing', role: 'landing', publicIPv4: '198.51.100.10' },
+      { id: 'node_jp_sb', name: 'JP-SoftBank-Node', role: 'relay', publicIPv4: '198.51.100.20' }
+    ],
+    inbounds: [
+      { id: 'in_vvr', nodeId: 'node_local', tag: 'in-vless-443', remark: 'CN2-GIA-VVR', protocol: 'vless', port: 443, enable: true, settings: { clients: [{ id: '11111111-1111-4111-8111-111111111111', flow: 'xtls-rprx-vision' }] } },
+      { id: 'in_hy2', nodeId: 'node_us_landing', tag: 'in-hy2-443', remark: 'US-HY2-443', protocol: 'hysteria2', port: 443, enable: true, settings: { users: [{ password: 'secret' }] } }
+    ],
+    outbounds: [
+      { id: 'out_direct', tag: 'direct', type: 'direct', enabled: true },
+      { id: 'out_block', tag: 'block', type: 'block', enabled: true }
+    ],
+    routing: {
+      final: 'direct',
+      rules: [
+        { id: 'rule_sniff', action: 'sniff', enabled: true },
+        { id: 'rule_quic_block', enabled: true, action: 'route', protocol: ['quic'], outbound: 'block' }
+      ]
+    },
+    certificates: []
+  };
+
+  // Verify Local Master (CN2 GIA Relay)
+  const localCfg = buildSingboxConfig(mockClusterState);
+  const localDirect = localCfg.outbounds.find((o) => o.tag === 'direct');
+  assert.equal(localDirect.domain_strategy, 'prefer_ipv4', 'Local master direct outbound must include domain_strategy: prefer_ipv4');
+  assert.equal(localCfg.route.rules[0].action, 'sniff');
+  const compiledQuic = localCfg.route.rules.find((r) => Array.isArray(r.protocol) && r.protocol.includes('quic'));
+  assert.ok(compiledQuic && compiledQuic.outbound === 'block', 'Compiled sing-box config must contain protocol:[quic] -> block');
+  assert.equal(compiledQuic.port, undefined, 'QUIC block uses sniffed protocol:[quic] without breaking non-QUIC UDP or TCP 443 websites/Google login');
+
+  // Verify Remote Landing Node (US 163 Landing with Hysteria2 on UDP 443)
+  const remoteCfg = compileNodeSingboxConfig(mockClusterState, 'node_us_landing').singboxConfig;
+  assert.equal(remoteCfg.outbounds.find((o) => o.tag === 'direct').domain_strategy, 'prefer_ipv4');
+  assert.ok(remoteCfg.inbounds.some((i) => i.type === 'hysteria2' && i.listen_port === 443), 'Hysteria2 inbound on UDP 443 must remain 100% intact');
+  assert.ok(remoteCfg.route.rules.some((r) => Array.isArray(r.protocol) && r.protocol.includes('quic') && r.outbound === 'block'));
+
+  // Verify ipv4_only & as_is strategies
+  mockClusterState.settings.directDomainStrategy = 'ipv4_only';
+  assert.equal(buildSingboxConfig(mockClusterState).outbounds.find((o) => o.tag === 'direct').domain_strategy, 'ipv4_only');
+  assert.equal(compileNodeSingboxConfig(mockClusterState, 'node_us_landing').singboxConfig.outbounds.find((o) => o.tag === 'direct').domain_strategy, 'ipv4_only');
+  mockClusterState.settings.directDomainStrategy = 'as_is';
+  assert.equal(buildSingboxConfig(mockClusterState).outbounds.find((o) => o.tag === 'direct').domain_strategy, undefined);
+
+  // 3) Verify PUT /api/settings persists directDomainStrategy & subBlockQuic
+  const updOn = await req(`${basePath}/api/settings`, { method: 'PUT', body: JSON.stringify({ directDomainStrategy: 'ipv4_only', subBlockQuic: true }) });
+  assert.equal(updOn.status, 200);
+  assert.equal(updOn.json.settings.directDomainStrategy, 'ipv4_only');
+  assert.equal(updOn.json.settings.subBlockQuic, true);
+
+  // 4) Verify Client Subscriptions (Clash / Surge / Sing-box) toggle subBlockQuic cleanly (no cache stale bug)
+  mockClusterState._configVersion = 999;
+  mockClusterState.settings.subBlockQuic = false;
+  const clashOff = formatSubscription(mockClusterState, 'tok_test_123456789012', 'clash', '198.51.100.1').body;
+  const surgeOff = formatSubscription(mockClusterState, 'tok_test_123456789012', 'surge', '198.51.100.1').body;
+  const sbOff = JSON.parse(formatSubscription(mockClusterState, 'tok_test_123456789012', 'singbox', '198.51.100.1').body);
+
+  mockClusterState.settings.subBlockQuic = true;
+  const clashOn = formatSubscription(mockClusterState, 'tok_test_123456789012', 'clash', '198.51.100.1').body;
+  const surgeOn = formatSubscription(mockClusterState, 'tok_test_123456789012', 'surge', '198.51.100.1').body;
+  const sbOn = JSON.parse(formatSubscription(mockClusterState, 'tok_test_123456789012', 'singbox', '198.51.100.1').body);
+
+  assert.ok(!clashOff.includes('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'));
+  assert.ok(clashOn.includes('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'));
+  assert.ok(!surgeOff.includes('AND,((PROTOCOL,UDP), (DEST-PORT,443)),REJECT'));
+  assert.ok(surgeOn.includes('AND,((PROTOCOL,UDP), (DEST-PORT,443)),REJECT'));
+  assert.ok(!sbOff.route.rules.some((r) => r.protocol === 'quic'));
+  assert.ok(sbOn.route.rules.some((r) => r.protocol === 'quic' && r.outbound === 'block'));
+
+  // Restore defaults cleanly
+  await req(`${basePath}/api/settings`, { method: 'PUT', body: JSON.stringify({ directDomainStrategy: 'prefer_ipv4', subBlockQuic: false }) });
+});
